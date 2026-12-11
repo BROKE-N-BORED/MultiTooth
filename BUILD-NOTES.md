@@ -1,0 +1,164 @@
+# Build notes (dev, not the user README)
+
+## Research, what the stack actually supports
+
+- Linux Mint 22 moved to PipeWire with pipewire-pulse and WirePlumber
+  (Mint release notes, quoted on the Mint forums); Mint 21 and older
+  use PulseAudio. pactl works on both, so pactl is the one interface.
+- PipeWire docs (docs.pipewire.org, pipewire-pulse-modules): the Pulse
+  emulation implements its own built-in modules, loadable with
+  `pactl load-module`, including module-combine-sink,
+  module-null-sink, module-loopback, module-remap-sink and
+  module-remap-source. External PulseAudio modules cannot load.
+- PipeWire module-loopback options (man page): source, sink,
+  latency_msec, rate, channels, channel_map, source_dont_move,
+  sink_dont_move, remix. Module-remap-sink/source: master,
+  master_channel_map, channels, channel_map, remix.
+- BlueZ bluetoothctl (man page): scan on/off, devices, info, pair
+  (agent must be selected first), trust, connect, disconnect;
+  --timeout and --agent capability flags exist.
+
+## Architecture chosen and why
+
+Not module-combine-sink: it copies the same sound to every sink with
+no per-speaker channels and no per-speaker delay. Instead:
+
+1. One module-null-sink named multitooth (stereo, or 6
+   channels in true surround), made the default sink. Pre-existing
+   sink-inputs are listed BEFORE any module loads and moved over, so
+   our own loopbacks can never be moved into the virtual sink.
+2. Per speaker, when the role needs specific channels, one
+   module-remap-source on the virtual monitor (Left = front-left mono,
+   Right = front-right mono, Center = mono downmix in stereo modes or
+   front-center in surround, surround Rear = rear-left,rear-right,
+   Same sound in surround = stereo downmix).
+3. Per speaker, one module-loopback to the real sink with
+   latency_msec = 20 + the user's delay, dont_move both ends.
+4. Volume is the real sink volume. Test sounds are generated WAVs
+   played with paplay --device.
+
+Delay honesty: latency_msec is the loopback buffer latency. On
+PulseAudio that is close to a true added delay; on PipeWire-Pulse the
+exact realised delay can differ from the number. The app therefore
+treats ms as a dial to tune by ear with the sync clicks, and says
+"holds this speaker back", not "exact". set-port-latency-offset was
+rejected: it changes reported latency for sync compensation, needs
+card/port names, persists outside the app, and is not a reliable
+audible delay on PipeWire. pw-loopback --delay is PipeWire-only and
+would break PulseAudio Mint and complicate cleanup.
+
+Movie front + rear: rear gets the full stereo at the user's rear
+volume. No fake DSP upmix is claimed; the requirement (rear never
+silent with stereo, rear level adjustable) is met plainly.
+
+True surround: 6-channel virtual sink, discrete extraction. LFE is
+not routed, stated in the UI. Real 5.1 source behaviour (whether a
+given player sends 6 channels to the default sink) is unproven here.
+
+Bluetooth: bluetoothctl, NoInputNoOutput agent (just-works pairing
+speakers use), 30 s pair timeout, then trust and connect. Devices
+already paired in Mint list normally. No device is hidden; audio
+(icon or Audio Sink/A2DP UUID) sorts first.
+
+Cleanup: state.json written after every module load (module indexes
+plus previous default); Stop, close, mid-start failure and next
+launch all tear down in reverse order and restore the default.
+
+## Design audit (BNB UI Design Source File Library)
+
+Read in full: repo design-rules.md (578 lines, philosophy, U1 to U39,
+D1 to D3, techniques), INDEX.md, verdicts.md, and the entries below.
+The current master copy's U3 also carries the 2026-11-18
+no-terminal-by-default extension (honored: click-only install, run
+and check). Skills read: ui-ux-pro-max, taste-skill (web
+focused; took plain copy, one system, real visual, quiet feedback),
+design-md-library (inspiration only; no brand file used, own identity
+kept). Joshua's rules won every conflict.
+
+An earlier one-window Tk draft was thrown out under U1 and U2 and
+rebuilt as native Qt (PySide6) with dedicated tabs.
+
+Rules applied, and where they show:
+- Core rule, U1, U34, U19: Room / Bluetooth / Speakers tabs, one job
+  per screen, room picture instead of routing jargon.
+- U2 native Qt; U3 double-click installer, icon, menu and desktop
+  entry, no terminal; U4 menu entry bakes in real installed paths
+  (the %k pattern is only in the zip's installer launcher, where it
+  resolves its own folder); U5 1020x680, geometry remembered.
+- U6 nothing selected by default (test-guarded); U7 no speaker count
+  limit (delay 0 to 600 ms in the UI, 0 to 1000 in core, concrete
+  reason: past that lip sync is unusable); U9 plain facts copy;
+  U10 no third-party brands in docs; U11 no bare ampersand labels;
+  U33 no em-dashes in visible text (both test-guarded).
+- U12 debug log layer (rotating file, 200-line ring, tracebacks,
+  Help > Debug report); U15 own identity: dark movie room, screen
+  glow, couch, speakers where you put them; U16 light plus state word
+  plus status line, always; U17 real limits in the UI (5.1 needed,
+  bass channel not sent, adapter stutter, pause and replay).
+- U18 one dialog at a time by construction; U20 every field explains
+  itself underneath; U21 minimum up front (checklist order);
+  U22 Help > How to Use; U27 single instance lock; U28 refresh keeps
+  current picks; U29 and U32 plain errors with Details, nothing
+  silent; U30 Bluetooth and routing work in worker threads;
+  U35/U36 backend picks rate, channels, modules, base latency; the
+  user only sees speakers, jobs, volume, delay; U38 real menu bar
+  (File, Go to, Help).
+
+Entries applied:
+- 003 Calm technology and 021 Glanceable surfaces: light plus one
+  state word plus one status sentence; no popups for normal work.
+- 006 Neo-skeuomorphism, lightly: pressable bordered buttons, big
+  slider handles, real 1 px borders; no knobs (entry warns against
+  rotational drag), sliders with numbers instead.
+- 012 Progressive disclosure: tabs; details one click away.
+- 013 Diegetic UI: the room is the interface for placement; errors
+  stay plain and in sight, per its warning.
+- 020 Setup checklist: four steps, honestly ticked from real state,
+  first step genuinely done. Adaptation: it stays as a quiet status
+  card instead of vanishing forever, because speaker state changes
+  every session.
+- 023 Focus-first navigation: 2 px border on :focus, never outline
+  (verdicts.md: outline renders 0 pixels in this PySide6 build).
+- 031 Empty and error states: empty lists say the next action; errors
+  name the fix, keep the user's picks, no jokes, no blame.
+- 033 Forgiving UI: Stop and close restore the previous output;
+  crash leftovers cleaned next launch; nothing destructive exists.
+- 042 Touch targets: buttons 44 px minimum, Start and Stop 60 px.
+- 048 Sound as UI feedback: only user-pressed test sound and sync
+  clicks, always paired with text; no decorative sounds.
+- 061 Feedback loops: every action answers in the status line with
+  state a person can interpret, not just a color.
+- 071 Microcopy: buttons say what happens; errors say what to do next.
+- 072 Dark mode done right: #17131d base (not pure black), lighter
+  raised cards, desaturated amber, off-white text, one token set.
+
+Verdicts.md lessons used: focus ring is border not outline; long
+dialog text scrolls with the button always visible; read-only list
+items have ItemIsUserCheckable cleared; feedback is text and state,
+not transform animation, on Qt.
+
+Not met, honestly:
+- U13 real-PC verdict: still owed on Joshua's Mint PC. D1 ship is
+  GitHub push plus Release. The connector snapshot push carries
+  UTF-8 text only, so the PNG icons are not in the snapshot commit;
+  they are in the Release zip (the install path, with the verified
+  executable modes), and the installer treats a missing icon as
+  non-fatal so a text-only repo copy still installs. D2/D3 installer
+  and creative icon are in the zip.
+- U24 resumable downloads: pip install is re-runnable and the
+  installer says so, but a partial wheel download is not resumed.
+- U26 cancel: scan is a fixed 8 seconds with visible state, no cancel
+  button; bluetoothctl timeout owns it.
+- U37 live measurements: no live level meters in v1; the room shows
+  real placed state, not invented numbers.
+- U27 focus: a second launch says the app is already open instead of
+  raising the window.
+- U39, U14, U23, U25, U31: no models, no web UI, no destructive
+  action, no heavy parallel work in this app.
+
+## Honest gaps
+
+Sandbox has no pactl, PipeWire, PulseAudio or Bluetooth, so routing
+and pairing are mock-tested only. Only Joshua's PC can prove: real
+pairing, two A2DP speakers at once on his adapter, PipeWire-Pulse
+module loads and realised delay, players sending 5.1, and stutter.

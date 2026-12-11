@@ -1,0 +1,457 @@
+"""Core tests: stdlib unittest, fake runner injection, no audio hardware.
+
+Run: python3 -m unittest tests.test_core -v   (or this file directly)
+"""
+import json
+import os
+import struct
+import sys
+import tempfile
+import unittest
+import wave
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from multitooth import core  # noqa: E402
+from multitooth.core import AudioError, SpeakerSetup  # noqa: E402
+
+ALSA = "alsa_output.pci-0000_00_1f.3.analog-stereo"
+BT = "bluez_output.AA_BB_CC_DD_EE_FF.1"
+BT2 = "bluez_output.11_22_33_44_55_66.1"
+
+
+def opts(argv):
+    return dict(a.split("=", 1) for a in argv if "=" in a)
+
+
+class FakeRunner:
+    """Records every command; answers pactl the way a healthy server would."""
+
+    def __init__(self, default=ALSA, sink_inputs="7\t1\t1\tfloat32le\n9\t2\t1\tfloat32le\n",
+                 fail_load=None, first_module=41, extra=None):
+        self.calls = []
+        self.default = default
+        self.sink_inputs = sink_inputs
+        self.fail_load = fail_load        # 1-based load-module call to fail
+        self.next_module = first_module
+        self.load_count = 0
+        self.extra = extra                # callable(cmd) -> tuple or None
+
+    def __call__(self, cmd, timeout=20):
+        cmd = list(cmd)
+        self.calls.append(cmd)
+        if self.extra:
+            answer = self.extra(cmd)
+            if answer is not None:
+                return answer
+        if cmd == ["pactl", "get-default-sink"]:
+            return 0, self.default + "\n", ""
+        if cmd == ["pactl", "list", "short", "sink-inputs"]:
+            return 0, self.sink_inputs, ""
+        if cmd[:2] == ["pactl", "load-module"]:
+            self.load_count += 1
+            if self.load_count == self.fail_load:
+                return 1, "", "Failure: Module initialization failed"
+            index = self.next_module
+            self.next_module += 1
+            return 0, "%d\n" % index, ""
+        return 0, "", ""
+
+    def find(self, *prefix):
+        return [c for c in self.calls if c[:len(prefix)] == list(prefix)]
+
+
+# --------------------------------------------------------------- Bluetooth
+class BluetoothParsingTests(unittest.TestCase):
+    def test_devices_lines(self):
+        devices = core.parse_devices(
+            "Device AA:BB:CC:DD:EE:FF Living Room Speaker\n"
+            "Device 11:22:33:44:55:66 JBL Flip 6\n"
+            "some junk line\n"
+            "\n")
+        self.assertEqual([d.address for d in devices],
+                         ["AA:BB:CC:DD:EE:FF", "11:22:33:44:55:66"])
+        self.assertEqual(devices[0].name, "Living Room Speaker")
+        self.assertEqual(devices[1].name, "JBL Flip 6")
+        # Parsing the list alone claims nothing about state.
+        self.assertFalse(devices[0].paired or devices[0].connected
+                         or devices[0].audio)
+
+    def test_devices_lowercase_mac_and_missing_name(self):
+        devices = core.parse_devices("Device aa:bb:cc:dd:ee:ff\n")
+        self.assertEqual(devices[0].address, "AA:BB:CC:DD:EE:FF")
+        self.assertEqual(devices[0].name, "aa:bb:cc:dd:ee:ff")
+
+    def test_info_paired_connected_speaker_icon(self):
+        info = core.parse_device_info(
+            "Device AA:BB:CC:DD:EE:FF (public)\n"
+            "\tName: Living Room Speaker\n"
+            "\tAlias: Living Room Speaker\n"
+            "\tIcon: audio-speakers\n"
+            "\tPaired: yes\n"
+            "\tTrusted: yes\n"
+            "\tConnected: yes\n")
+        self.assertEqual(info, {"paired": True, "connected": True,
+                                "audio": True, "name": "Living Room Speaker"})
+
+    def test_info_audio_sink_uuid_without_icon(self):
+        info = core.parse_device_info(
+            "\tName: Mystery Box\n\tPaired: yes\n\tConnected: no\n"
+            "\tUUID: Audio Sink                (0000110b-0000-1000-8000-00805f9b34fb)\n")
+        self.assertTrue(info["audio"])
+        self.assertTrue(info["paired"])
+        self.assertFalse(info["connected"])
+
+    def test_info_headset_icon_is_audio(self):
+        info = core.parse_device_info("\tIcon: audio-headset\n\tPaired: no\n")
+        self.assertTrue(info["audio"])
+        self.assertFalse(info["paired"])
+
+    def test_info_mouse_is_not_audio(self):
+        info = core.parse_device_info(
+            "\tName: MX Master\n\tIcon: input-mouse\n"
+            "\tPaired: yes\n\tConnected: yes\n"
+            "\tUUID: Human Interface Device    (00001124-0000-1000-8000-00805f9b34fb)\n")
+        self.assertFalse(info["audio"])
+        self.assertTrue(info["paired"] and info["connected"])
+
+    def test_devices_via_runner_audio_first_nothing_hidden(self):
+        infos = {
+            "AA:BB:CC:DD:EE:FF": "\tName: Speaker\n\tIcon: audio-speakers\n"
+                                 "\tPaired: yes\n\tConnected: yes\n",
+            "11:22:33:44:55:66": "\tName: A Mouse\n\tIcon: input-mouse\n"
+                                 "\tPaired: yes\n\tConnected: no\n",
+        }
+
+        def runner(cmd, timeout=20):
+            if cmd == ["bluetoothctl", "devices"]:
+                return 0, ("Device 11:22:33:44:55:66 A Mouse\n"
+                           "Device AA:BB:CC:DD:EE:FF Speaker\n"), ""
+            if cmd[:2] == ["bluetoothctl", "info"]:
+                return 0, infos[cmd[2]], ""
+            return 0, "", ""
+
+        devices = core.Bluetooth(runner=runner).devices()
+        self.assertEqual([d.name for d in devices], ["Speaker", "A Mouse"])
+        self.assertTrue(devices[0].audio and devices[0].connected)
+
+
+# -------------------------------------------------------------------- sinks
+class SinkParsingTests(unittest.TestCase):
+    def test_json_virtual_excluded_bluetooth_flagged(self):
+        sinks = core.parse_sinks_json(json.dumps([
+            {"name": ALSA, "description": "Built-in Audio Analog Stereo"},
+            {"name": BT, "description": "Living Room Speaker"},
+            {"name": core.VIRTUAL, "description": "MultiTooth"},
+            {"name": core.VIRTUAL + "_spk0", "description": "leftover"},
+            {"name": "", "description": "nameless"},
+            {"name": "usb_output", "description": "Bluetooth dongle thing"},
+            {"name": "hdmi_output"},
+        ]))
+        self.assertEqual([s.name for s in sinks],
+                         [ALSA, BT, "usb_output", "hdmi_output"])
+        self.assertEqual([s.bluetooth for s in sinks],
+                         [False, True, True, False])
+        self.assertEqual(sinks[3].description, "hdmi_output")  # fallback
+
+    def test_text_virtual_excluded_bluetooth_flagged(self):
+        sinks = core.parse_sinks_text(
+            "Sink #0\n\tState: RUNNING\n\tName: %s\n"
+            "\tDescription: Built-in Audio Analog Stereo\n"
+            "Sink #1\n\tState: IDLE\n\tName: %s\n"
+            "\tDescription: Living Room Speaker\n"
+            "Sink #2\n\tState: IDLE\n\tName: %s\n"
+            "\tDescription: MultiTooth\n"
+            "Sink #3\n\tName: %s_spk1\n\tDescription: leftover\n"
+            % (ALSA, BT, core.VIRTUAL, core.VIRTUAL))
+        self.assertEqual([(s.name, s.description, s.bluetooth) for s in sinks],
+                         [(ALSA, "Built-in Audio Analog Stereo", False),
+                          (BT, "Living Room Speaker", True)])
+
+    def test_sinks_falls_back_to_text_when_json_unusable(self):
+        def extra(cmd):
+            if cmd == ["pactl", "--format=json", "list", "sinks"]:
+                return 1, "", "old pactl"
+            if cmd == ["pactl", "list", "sinks"]:
+                return 0, "Sink #0\n\tName: %s\n\tDescription: Built-in\n" % ALSA, ""
+            return None
+        with tempfile.TemporaryDirectory() as d:
+            audio = core.Audio(runner=FakeRunner(extra=extra), config_dir=d)
+            self.assertEqual([s.name for s in audio.sinks()], [ALSA])
+
+    def test_short_ids(self):
+        self.assertEqual(core.parse_short_ids("7\t1\t1\njunk\n\n9\t2\t1\n"),
+                         ["7", "9"])
+
+
+# ------------------------------------------------------------------- plan
+class PlanTests(unittest.TestCase):
+    def assert_virtual(self, cmd, channels, cmap):
+        kind, argv = cmd
+        self.assertEqual(kind, "virtual")
+        self.assertEqual(argv[:3], ["pactl", "load-module", "module-null-sink"])
+        o = opts(argv)
+        self.assertEqual(o["sink_name"], core.VIRTUAL)
+        self.assertEqual(o["channels"], str(channels))
+        self.assertEqual(o["channel_map"], cmap)
+
+    def test_same_mode_plain_stereo_for_every_role(self):
+        cmds = core.plan_commands("same", [
+            SpeakerSetup(ALSA, "Left"), SpeakerSetup(BT, "Center"),
+            SpeakerSetup(BT2, "Rear")])
+        self.assert_virtual(cmds[0], 2, "front-left,front-right")
+        # Party mode: no remaps at all, everybody copies the monitor.
+        self.assertEqual([k for k, _ in cmds],
+                         ["virtual", "loopback", "loopback", "loopback"])
+        for _, argv in cmds[1:]:
+            self.assertEqual(opts(argv)["source"], core.VIRTUAL + ".monitor")
+        self.assertEqual([opts(a)["sink"] for _, a in cmds[1:]],
+                         [ALSA, BT, BT2])
+
+    def test_movie_rear_is_not_silent_plain_stereo_loopback(self):
+        cmds = core.plan_commands("movie", [
+            SpeakerSetup(ALSA, "Front"), SpeakerSetup(BT, "Rear")])
+        self.assert_virtual(cmds[0], 2, "front-left,front-right")
+        self.assertEqual([k for k, _ in cmds],
+                         ["virtual", "loopback", "loopback"])
+        rear = opts(cmds[2][1])
+        # The whole point: normal stereo has no rear channels, so the
+        # rear gets the full stereo monitor, not an empty extraction.
+        self.assertEqual(rear["source"], core.VIRTUAL + ".monitor")
+        self.assertEqual(rear["sink"], BT)
+        self.assertNotIn("rear-left", " ".join(a for _, argv in cmds
+                                               for a in argv))
+
+    def test_movie_left_right_center_remaps(self):
+        cmds = core.plan_commands("movie", [
+            SpeakerSetup("s_left", "Left"), SpeakerSetup("s_right", "Right"),
+            SpeakerSetup("s_center", "Center")])
+        self.assertEqual([k for k, _ in cmds],
+                         ["virtual", "remap", "loopback", "remap", "loopback",
+                          "remap", "loopback"])
+        left, right, center = (opts(cmds[i][1]) for i in (1, 3, 5))
+        for o in (left, right, center):
+            self.assertEqual(o["master"], core.VIRTUAL + ".monitor")
+            self.assertEqual(o["channel_map"], "mono")
+            self.assertEqual(o["channels"], "1")
+        self.assertEqual((left["master_channel_map"], left["remix"]),
+                         ("front-left", "no"))
+        self.assertEqual((right["master_channel_map"], right["remix"]),
+                         ("front-right", "no"))
+        # Center from stereo = left+right mixed: remix yes, no channel pick.
+        self.assertEqual(center["remix"], "yes")
+        self.assertNotIn("master_channel_map", center)
+        # Each loopback reads its own remap, in order.
+        for remap_at, loop_at in ((1, 2), (3, 4), (5, 6)):
+            self.assertEqual(opts(cmds[loop_at][1])["source"],
+                             opts(cmds[remap_at][1])["source_name"])
+
+    def test_surround_six_channels_and_rear_extraction(self):
+        cmds = core.plan_commands("surround", [
+            SpeakerSetup(ALSA, "Front"), SpeakerSetup(BT, "Rear"),
+            SpeakerSetup("s_center", "Center"),
+            SpeakerSetup("s_same", "Same sound")])
+        self.assert_virtual(
+            cmds[0], 6,
+            "front-left,front-right,front-center,lfe,rear-left,rear-right")
+        front, rear, center, same = (opts(cmds[i][1]) for i in (1, 3, 5, 7))
+        self.assertEqual((front["channel_map"], front["master_channel_map"],
+                          front["remix"], front["channels"]),
+                         ("front-left,front-right", "front-left,front-right",
+                          "no", "2"))
+        # Rear really is the rear pair, presented as a stereo pair.
+        self.assertEqual((rear["channel_map"], rear["master_channel_map"],
+                          rear["remix"]),
+                         ("front-left,front-right", "rear-left,rear-right", "no"))
+        self.assertEqual((center["channel_map"], center["master_channel_map"]),
+                         ("mono", "front-center"))
+        self.assertEqual(same["remix"], "yes")       # downmix
+        self.assertNotIn("master_channel_map", same)
+
+    def test_surround_left_right(self):
+        cmds = core.plan_commands("surround", [
+            SpeakerSetup("a", "Left"), SpeakerSetup("b", "Right")])
+        self.assertEqual(opts(cmds[1][1])["master_channel_map"], "front-left")
+        self.assertEqual(opts(cmds[3][1])["master_channel_map"], "front-right")
+
+    def test_latency_is_base_plus_delay_and_dont_move(self):
+        cmds = core.plan_commands("movie", [
+            SpeakerSetup(ALSA, "Front", delay_ms=180),
+            SpeakerSetup(BT, "Rear", delay_ms=0),
+            SpeakerSetup(BT2, "Left", delay_ms=1000)])
+        loops = [opts(a) for k, a in cmds if k == "loopback"]
+        self.assertEqual([o["latency_msec"] for o in loops],
+                         [str(20 + 180), "20", str(20 + 1000)])
+        self.assertEqual(core.BASE_LATENCY_MS, 20)
+        for o in loops:
+            self.assertEqual(o["source_dont_move"], "true")
+            self.assertEqual(o["sink_dont_move"], "true")
+
+    def test_validation_errors(self):
+        one = [SpeakerSetup(ALSA, "Front")]
+        for mode, setups, words in [
+                ("", one, "Pick how"),            # no mode picked
+                (None, one, "Pick how"),
+                ("bogus", one, "Pick how"),
+                ("movie", [], "at least one speaker"),
+                ("movie", [SpeakerSetup(ALSA, "")], "Pick a job"),
+                ("movie", [SpeakerSetup(ALSA, "Ceiling")], "Pick a job"),
+                ("movie", [SpeakerSetup(ALSA, "Front", delay_ms=-1)], "Delay"),
+                ("movie", [SpeakerSetup(ALSA, "Front", delay_ms=1001)], "Delay"),
+                ("movie", [SpeakerSetup(ALSA, "Front", volume=101)], "Volume")]:
+            with self.subTest(mode=mode, setups=setups):
+                with self.assertRaises(AudioError) as caught:
+                    core.plan_commands(mode, setups)
+                self.assertIn(words, caught.exception.plain)
+
+
+# -------------------------------------------------------------- start/stop
+class StartStopTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.dir = self.tmp.name
+
+    def make(self, **kw):
+        runner = FakeRunner(**kw)
+        return core.Audio(runner=runner, config_dir=self.dir), runner
+
+    def test_start_saves_modules_moves_existing_streams(self):
+        audio, r = self.make()
+        result = audio.start("movie", [
+            SpeakerSetup(ALSA, "Front", volume=80, delay_ms=150),
+            SpeakerSetup(BT, "Rear", volume=55)])
+        self.assertEqual(result, {"modules": ["41", "42", "43"],
+                                  "previous_default": ALSA,
+                                  "moved_streams": 2})
+        with open(os.path.join(self.dir, "state.json")) as f:
+            self.assertEqual(json.load(f), {"modules": ["41", "42", "43"],
+                                            "previous_default": ALSA})
+        # Pre-existing streams noted BEFORE the first module load, so our
+        # own loopbacks can never be moved into the virtual sink.
+        listed = r.calls.index(["pactl", "list", "short", "sink-inputs"])
+        first_load = next(i for i, c in enumerate(r.calls)
+                          if c[:2] == ["pactl", "load-module"])
+        self.assertLess(listed, first_load)
+        self.assertIn(["pactl", "set-sink-volume", ALSA, "80%"], r.calls)
+        self.assertIn(["pactl", "set-sink-volume", BT, "55%"], r.calls)
+        self.assertIn(["pactl", "set-sink-mute", BT, "0"], r.calls)
+        self.assertIn(["pactl", "set-default-sink", core.VIRTUAL], r.calls)
+        self.assertEqual(r.find("pactl", "move-sink-input"),
+                         [["pactl", "move-sink-input", "7", core.VIRTUAL],
+                          ["pactl", "move-sink-input", "9", core.VIRTUAL]])
+        self.assertLess(r.calls.index(["pactl", "set-default-sink",
+                                       core.VIRTUAL]),
+                        r.calls.index(["pactl", "move-sink-input", "7",
+                                       core.VIRTUAL]))
+
+    def test_stop_restores_previous_and_unloads_in_reverse(self):
+        audio, r = self.make()
+        audio.start("movie", [SpeakerSetup(ALSA, "Front"),
+                              SpeakerSetup(BT, "Left")])  # virtual+loop+remap+loop
+        r.calls.clear()
+        self.assertEqual(audio.stop(), [])
+        self.assertEqual(r.calls, [
+            ["pactl", "set-default-sink", ALSA],          # previous first
+            ["pactl", "unload-module", "44"],             # loopbacks first
+            ["pactl", "unload-module", "43"],
+            ["pactl", "unload-module", "42"],
+            ["pactl", "unload-module", "41"],             # virtual last
+        ])
+        self.assertFalse(os.path.exists(os.path.join(self.dir, "state.json")))
+        self.assertEqual(audio.stop(), [])                # stopping again: no-op
+
+    def test_failure_mid_start_tears_down_what_was_made(self):
+        audio, r = self.make(fail_load=3)   # virtual ok, front ok, rear fails
+        with self.assertRaises(AudioError) as caught:
+            audio.start("movie", [SpeakerSetup(ALSA, "Front"),
+                                  SpeakerSetup(BT, "Rear"),
+                                  SpeakerSetup(BT2, "Left")])
+        self.assertIn("Nothing was left half-done", caught.exception.plain)
+        self.assertIn("Module initialization failed", caught.exception.detail)
+        # Only the two modules actually made are unloaded, in reverse.
+        self.assertEqual(r.find("pactl", "unload-module"),
+                         [["pactl", "unload-module", "42"],
+                          ["pactl", "unload-module", "41"]])
+        self.assertIn(["pactl", "set-default-sink", ALSA], r.calls)
+        self.assertNotIn(["pactl", "set-default-sink", core.VIRTUAL], r.calls)
+        self.assertEqual(r.find("pactl", "move-sink-input"), [])
+        self.assertFalse(os.path.exists(os.path.join(self.dir, "state.json")))
+
+    def test_non_numeric_module_index_is_a_failure(self):
+        def extra(cmd):
+            if cmd[:2] == ["pactl", "load-module"]:
+                return 0, "not-a-number\n", ""
+            return None
+        audio, r = self.make(extra=extra)
+        with self.assertRaises(AudioError):
+            audio.start("same", [SpeakerSetup(ALSA, "Front")])
+        self.assertFalse(os.path.exists(os.path.join(self.dir, "state.json")))
+
+    def test_previous_default_never_the_virtual_sink_itself(self):
+        audio, r = self.make(default=core.VIRTUAL)
+        result = audio.start("same", [SpeakerSetup(ALSA, "Front")])
+        self.assertEqual(result["previous_default"], "")
+        r.calls.clear()
+        audio.stop()
+        self.assertEqual(r.find("pactl", "set-default-sink"), [])
+
+    def test_cleanup_leftovers(self):
+        audio, r = self.make()
+        self.assertFalse(audio.cleanup_leftovers())      # nothing left over
+        self.assertEqual(r.calls, [])
+        # Simulate a crash: state file on disk, fresh Audio object.
+        with open(os.path.join(self.dir, "state.json"), "w") as f:
+            json.dump({"modules": ["41", "42"], "previous_default": ALSA}, f)
+        fresh, r2 = self.make()
+        self.assertTrue(fresh.cleanup_leftovers())
+        self.assertEqual(r2.calls, [["pactl", "set-default-sink", ALSA],
+                                    ["pactl", "unload-module", "42"],
+                                    ["pactl", "unload-module", "41"]])
+        self.assertFalse(fresh.cleanup_leftovers())
+
+
+# ------------------------------------------------------------------- config
+class ConfigAndSoundTests(unittest.TestCase):
+    def test_first_run_is_none(self):
+        with tempfile.TemporaryDirectory() as d:
+            self.assertIsNone(core.load_config(os.path.join(d, "never-made")))
+            self.assertIsNone(core.load_config(d))
+
+    def test_save_load_roundtrip_and_corrupt_file(self):
+        with tempfile.TemporaryDirectory() as d:
+            config = {"mode": "movie", "speakers": [
+                {"sink": ALSA, "role": "Front", "volume": 80, "delay_ms": 150},
+                {"sink": BT, "role": "Rear", "volume": 55, "delay_ms": 0}]}
+            core.save_config(config, d)
+            self.assertEqual(core.load_config(d), config)
+            with open(os.path.join(d, "config.json"), "w") as f:
+                f.write("{ not json")
+            self.assertIsNone(core.load_config(d))       # selects nothing
+
+    def check_wav(self, path, frames):
+        with wave.open(path, "rb") as w:
+            self.assertEqual((w.getnchannels(), w.getsampwidth(),
+                              w.getframerate(), w.getnframes()),
+                             (1, 2, 48000, frames))
+            samples = struct.unpack("<%dh" % frames, w.readframes(frames))
+        self.assertGreater(max(samples), 1000)          # not silence
+        return samples
+
+    def test_tone_wav_valid(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = core.make_tone_wav(os.path.join(d, "tone.wav"))
+            self.check_wav(path, int(48000 * 0.7))
+
+    def test_click_wav_valid_with_quiet_gaps(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = core.make_click_wav(os.path.join(d, "clicks.wav"))
+            samples = self.check_wav(path, int(48000 * 0.6 * 6))
+            for c in range(6):                            # a click each gap
+                start = int(c * 0.6 * 48000)
+                self.assertGreater(max(samples[start:start + 960]), 1000)
+                # ... and real quiet after it, so a double click stands out
+                self.assertEqual(set(samples[start + 2000:start + 20000]), {0})
+
+
+if __name__ == "__main__":
+    unittest.main()

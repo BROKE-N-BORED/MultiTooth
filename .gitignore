@@ -1,0 +1,13 @@
+__pycache__/
+*.pyc
+.venv/
+*.egg-info/
+*.zip
+
+# Local secrets, never committed
+.env
+.env.*
+*.pem
+*.key
+credentials.json
+secrets.json
