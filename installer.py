@@ -22,7 +22,7 @@ import sys
 HERE = os.path.dirname(os.path.abspath(__file__))
 PREFIX = os.path.expanduser("~/.local/share/multitooth")
 SKIP = os.environ.get("MULTITOOTH_SKIP_DEPS") == "1"
-VERSION = "1.0.2"
+VERSION = "1.0.3"
 # The app imports only QtCore, QtGui and QtWidgets, so Essentials is
 # the whole toolkit it needs, at a third of the download.
 TOOLKIT = "PySide6-Essentials"

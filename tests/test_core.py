@@ -351,7 +351,8 @@ class PlanTests(unittest.TestCase):
                 ("movie", [SpeakerSetup(ALSA, "Ceiling")], "Pick a job"),
                 ("movie", [SpeakerSetup(ALSA, "Front", delay_ms=-1)], "Delay"),
                 ("movie", [SpeakerSetup(ALSA, "Front", delay_ms=1001)], "Delay"),
-                ("movie", [SpeakerSetup(ALSA, "Front", volume=101)], "Volume")]:
+                ("movie", [SpeakerSetup(ALSA, "Front", volume=101)], "Volume"),
+                ("movie", [SpeakerSetup(ALSA, "Front", volume=0)], "volume 0")]:
             with self.subTest(mode=mode, setups=setups):
                 with self.assertRaises(AudioError) as caught:
                     core.plan_commands(mode, setups)
@@ -477,7 +478,8 @@ class ConfigAndSoundTests(unittest.TestCase):
                 {"sink": ALSA, "role": "Front", "volume": 80, "delay_ms": 150},
                 {"sink": BT, "role": "Rear", "volume": 55, "delay_ms": 0}]}
             core.save_config(config, d)
-            self.assertEqual(core.load_config(d), config)
+            self.assertEqual(core.load_config(d),
+                             dict(config, version=core.CONFIG_VERSION))
             with open(os.path.join(d, "config.json"), "w") as f:
                 f.write("{ not json")
             self.assertIsNone(core.load_config(d))       # selects nothing
@@ -486,26 +488,99 @@ class ConfigAndSoundTests(unittest.TestCase):
         with wave.open(path, "rb") as w:
             self.assertEqual((w.getnchannels(), w.getsampwidth(),
                               w.getframerate(), w.getnframes()),
-                             (1, 2, 48000, frames))
-            samples = struct.unpack("<%dh" % frames, w.readframes(frames))
+                             (2, 2, 48000, frames))
+            both = struct.unpack("<%dh" % (frames * 2),
+                                 w.readframes(frames))
+            samples = both[::2]
+            self.assertEqual(samples, both[1::2])     # real stereo, both ears
         self.assertGreater(max(samples), 1000)          # not silence
         return samples
 
     def test_tone_wav_valid(self):
         with tempfile.TemporaryDirectory() as d:
             path = core.make_tone_wav(os.path.join(d, "tone.wav"))
-            self.check_wav(path, int(48000 * 0.7))
+            samples = self.check_wav(
+                path, int(48000 * 0.35) + int(48000 * 0.7) * 2
+                + int(48000 * 0.2))
+            # Wake-up silence first, then two loud beeps a sleeping
+            # Bluetooth speaker cannot swallow whole.
+            self.assertEqual(set(samples[:int(48000 * 0.3)]), {0})
+            self.assertGreater(max(samples), 15000)
+            second = samples[int(48000 * 1.3):]
+            self.assertGreater(max(second), 15000)
 
     def test_click_wav_valid_with_quiet_gaps(self):
         with tempfile.TemporaryDirectory() as d:
             path = core.make_click_wav(os.path.join(d, "clicks.wav"))
-            samples = self.check_wav(path, int(48000 * 0.6 * 6))
+            lead = int(48000 * 0.4)
+            samples = self.check_wav(path, lead + int(48000 * 0.6 * 6))
             for c in range(6):                            # a click each gap
-                start = int(c * 0.6 * 48000)
+                start = lead + int(c * 0.6 * 48000)
                 self.assertGreater(max(samples[start:start + 960]), 1000)
                 # ... and real quiet after it, so a double click stands out
                 self.assertEqual(set(samples[start + 2000:start + 20000]), {0})
 
+
+class RealPcFixTests(unittest.TestCase):
+    def test_plain_names_and_real_volumes_json_and_text(self):
+        sinks = core.parse_sinks_json(json.dumps([
+            {"name": "alsa_output.pci-0000_04_00.6.analog-stereo",
+             "description": "Family 17h/19h HD Audio Controller Analog Stereo",
+             "mute": False,
+             "volume": {"front-left": {"value_percent": "65%"},
+                        "front-right": {"value_percent": "65%"}}},
+            {"name": BT, "description": "SoundBox Pro+", "mute": True,
+             "volume": {"front-left": {"value_percent": "40%"}}},
+            {"name": "alsa_output.pci-1.hdmi-stereo",
+             "description": "HDMI Audio"},
+            {"name": "alsa_output.usb-thing.analog-stereo",
+             "description": "USB Thing"}]))
+        self.assertEqual([s.plain_name for s in sinks],
+                         ["Computer speakers", "SoundBox Pro+",
+                          "TV or monitor", "USB speakers"])
+        self.assertEqual([(s.volume, s.muted) for s in sinks[:2]],
+                         [(65, False), (40, True)])
+        text = core.parse_sinks_text(
+            "Sink #0\n\tName: %s\n\tDescription: Built-in Audio\n"
+            "\tMute: yes\n"
+            "\tVolume: front-left: 40000 /  61%% / -13 dB,   "
+            "front-right: 40000 /  61%% / -13 dB\n"
+            "\tBase Volume: 65536 / 100%%\n" % ALSA)
+        self.assertEqual((text[0].volume, text[0].muted,
+                          text[0].plain_name), (61, True, "Computer speakers"))
+
+    def test_test_sound_unmutes_sets_level_then_plays(self):
+        with tempfile.TemporaryDirectory() as d:
+            r = FakeRunner()
+            core.Audio(runner=r, config_dir=d).play_test("/tmp/t.wav", BT, 60)
+            self.assertEqual(r.calls, [
+                ["pactl", "set-sink-mute", BT, "0"],
+                ["pactl", "set-sink-volume", BT, "60%"],
+                ["paplay", "--device=" + BT, "/tmp/t.wav"]])
+
+    def test_start_pins_combined_output_and_checks_volume_commands(self):
+        with tempfile.TemporaryDirectory() as d:
+            r = FakeRunner()
+            core.Audio(runner=r, config_dir=d).start(
+                "movie", [SpeakerSetup(ALSA, "Front", volume=65),
+                          SpeakerSetup(BT, "Rear", volume=55)])
+            self.assertIn(["pactl", "set-sink-mute", core.VIRTUAL, "0"],
+                          r.calls)
+            self.assertIn(["pactl", "set-sink-volume", core.VIRTUAL, "100%"],
+                          r.calls)
+        with tempfile.TemporaryDirectory() as d:
+            def extra(cmd):
+                if cmd[:3] == ["pactl", "set-sink-volume", BT]:
+                    return 1, "", "No such entity"
+                return None
+            r = FakeRunner(extra=extra)
+            with self.assertRaises(AudioError) as caught:
+                core.Audio(runner=r, config_dir=d).start(
+                    "movie", [SpeakerSetup(ALSA, "Front"),
+                              SpeakerSetup(BT, "Rear")])
+            self.assertIn("would not set", caught.exception.plain)
+            self.assertIn("No such entity", caught.exception.detail)
+            self.assertTrue(r.find("pactl", "unload-module"))  # torn down
 
 import installer  # noqa: E402
 from unittest import mock  # noqa: E402

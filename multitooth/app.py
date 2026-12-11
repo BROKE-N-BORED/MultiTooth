@@ -12,7 +12,8 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from multitooth import core, loglayer  # noqa: E402
 from multitooth.core import AudioError  # noqa: E402
 
-from PySide6.QtCore import Qt, QSettings, QThread, Signal, QLockFile, QDir
+from PySide6.QtCore import (Qt, QSettings, QThread, QTimer, Signal,
+                            QLockFile, QDir)
 from PySide6.QtGui import QAction, QColor, QFont, QPainter, QPen
 from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDialog,
                                QFrame, QHBoxLayout, QLabel, QListWidget,
@@ -51,6 +52,18 @@ QMenu::item:selected { background:#3a2f50; }
 QSlider::groove:horizontal { height:8px; background:#3a3049; border-radius:4px; }
 QSlider::handle:horizontal { width:24px; margin:-8px 0; border-radius:12px;
   background:#d9a45c; border:1px solid #8a5a1e; }
+/* Indicators are drawn HERE, never left to the system style. With an
+   app stylesheet and no indicator rules, Qt drew no box at all for an
+   unchecked checkbox or radio on a real Mint PC (photo, 2026-12-10),
+   so there was nothing to see or tick. Big, amber, filled when on. */
+QCheckBox, QRadioButton { spacing:12px; }
+QCheckBox::indicator { width:26px; height:26px; border:2px solid #d9a45c;
+  border-radius:6px; background:#17131d; }
+QCheckBox::indicator:checked { background:#d9a45c; border:2px solid #f2c98a; }
+QRadioButton::indicator { width:24px; height:24px; border:2px solid #d9a45c;
+  border-radius:13px; background:#17131d; }
+QRadioButton::indicator:checked { background:#d9a45c; border:2px solid #f2c98a; }
+QLabel#speaker { font-size:16px; font-weight:bold; }
 """
 
 ROLE_SPOTS = {   # x, y as fractions of the room
@@ -64,8 +77,9 @@ The movie setup (one speaker in front, one behind you)
 1. Bluetooth tab: put the speaker in pairing mode, press Scan, click
    its name, press Pair. Speakers already paired in Mint settings are
    already in the list. Press Connect for each one you want.
-2. Speakers tab: tick the computer speakers and give them the job
-   Front. Tick the Bluetooth speaker behind you and give it Rear.
+2. Speakers tab: tick Use this speaker on the computer speakers
+   and give them the job Front. Tick Use this speaker on the
+   Bluetooth speaker behind you and give it Rear.
    Press Test sound if you are not sure which is which.
 3. Room tab: pick Movie front + rear, then press Start.
 4. Play the movie. Turn the rear speaker volume down a little so it
@@ -167,6 +181,25 @@ class RoomView(QWidget):
                        "No speakers placed yet. Tick speakers on the "
                        "Speakers tab and they will show up in this room.")
         p.end()
+
+
+class NoWheelSlider(QSlider):
+    """Scrolling the page must never turn a speaker down.
+
+    A plain QSlider eats the mouse wheel and moves 3 points a notch
+    (probed), and these sliders span the whole card, so scrolling the
+    Speakers tab drives volumes toward 0 while the page sits still.
+    Ignore the wheel and let the scroll area have it. Dragging and
+    the keyboard still work.
+    """
+    def wheelEvent(self, event):
+        event.ignore()
+
+
+class NoWheelCombo(QComboBox):
+    """Same trap: one wheel notch changed a blank job to Front."""
+    def wheelEvent(self, event):
+        event.ignore()
 
 
 def _label(text, hint=False):
@@ -342,10 +375,10 @@ class MainWindow(QMainWindow):
 
     def _speakers_tab(self):
         page = QWidget(); lay = QVBoxLayout(page)
-        lay.addWidget(_label("Tick each speaker you want and give it a job. "
-                             "The computer's own speakers are in this list "
-                             "too. Changes to delay take effect when you "
-                             "press Start."))
+        lay.addWidget(_label("Tick Use this speaker on each speaker you want, then give "
+                             "it a job. The computer speakers are in this "
+                             "list too. Volume changes the real speaker "
+                             "right away. Delay takes effect at Start."))
         self.speaker_box = QVBoxLayout()
         holder = QWidget(); holder.setLayout(self.speaker_box)
         scroll = QScrollArea(); scroll.setWidgetResizable(True)
@@ -398,7 +431,7 @@ class MainWindow(QMainWindow):
                 for name, r in self.rows.items() if r["use"].isChecked()]
 
     def _sync_room(self):
-        names = {s.name: s.description for s in self.sinks}
+        names = {s.name: s.plain_name for s in self.sinks}
         picked = self.setups() if hasattr(self, "rows") else []
         self.room.placed = [(s.role, names.get(s.sink, s.sink))
                             for s in picked if s.role]
@@ -407,8 +440,8 @@ class MainWindow(QMainWindow):
         steps = [
             (True, "Open the app"),
             (bool(self.sinks), "Have a speaker connected (Bluetooth tab)"),
-            (bool(picked) and all(s.role for s in picked),
-             "Tick speakers and give each a job (Speakers tab)"),
+            (bool(picked) and all(s.role and s.volume > 0 for s in picked),
+             "Tick Use this speaker and give each a job (Speakers tab)"),
             (bool(self.mode()), "Pick how to split the sound, then Start"),
         ]
         self.checklist.setText("\n".join(
@@ -509,6 +542,26 @@ class MainWindow(QMainWindow):
                         "%s is disconnected.")
 
     # -------------------------------------------------------------- speakers
+    def _starting_volume(self, sink, old, keep):
+        """Never silently 0. In-session picks are the user's, a current
+        saved setup is too, but an unversioned v1.0 config could hold
+        wheel-zeroed volumes, so its zeros are ignored once. Then the
+        speaker's real current level, then 80."""
+        if old:
+            return int(old["volume"])
+        if keep and keep.get("volume") is not None:
+            saved = max(0, min(100, int(keep["volume"])))
+            if saved > 0 or (self.saved or {}).get("version", 1) >= 2:
+                return saved
+        if sink.volume:
+            return max(1, min(100, int(sink.volume)))
+        return 80
+
+    def _apply_volume(self, sink, slider):
+        percent = slider.value()
+        self._bg(lambda: self.audio.set_volume(sink.name, percent),
+                 lambda _r, e: self._error(e) if e else None)
+
     def refresh_speakers(self, quiet=False):
         try:
             self.sinks = self.audio.sinks()
@@ -539,15 +592,19 @@ class MainWindow(QMainWindow):
             keep = None if old else saved.get(sink.name)
             card = QFrame(); card.setObjectName("card")
             lay = QVBoxLayout(card)
-            use = QCheckBox(sink.description +
-                            ("  [Bluetooth]" if sink.bluetooth
-                             else "  [computer / wired]"))
-            use.setMinimumHeight(36)
+            heading = _label(sink.plain_name +
+                             ("  [Bluetooth]" if sink.bluetooth else ""))
+            heading.setObjectName("speaker")
+            lay.addWidget(heading)
+            if sink.description != sink.plain_name:
+                lay.addWidget(_label(sink.description, hint=True))
+            use = QCheckBox("Use this speaker")
+            use.setMinimumHeight(44)
             use.setChecked(bool(old["use"]) if old else bool(keep))
             lay.addWidget(use)
             row = QHBoxLayout()
             row.addWidget(QLabel("Job:"))
-            role = QComboBox(); role.addItem(""); role.addItems(core.ROLES)
+            role = NoWheelCombo(); role.addItem(""); role.addItems(core.ROLES)
             role.setMinimumHeight(40)
             role.setCurrentText(old["role"] if old else (keep or {}).get("role", ""))
             row.addWidget(role)
@@ -560,18 +617,19 @@ class MainWindow(QMainWindow):
             sliders = {}
             for key, text, top, start, why in [
                     ("volume", "Volume", 100,
-                     int(old["volume"]) if old else int((keep or {}).get("volume", 80)),
-                     "How loud this speaker is."),
+                     self._starting_volume(sink, old, keep),
+                     "How loud this speaker is. Moving it changes the "
+                     "real speaker right away."),
                     ("delay", "Delay ms", 600,
                      int(old["delay_ms"]) if old else int((keep or {}).get("delay_ms", 0)),
                      "Holds this speaker back so a fast speaker can wait "
                      "for a slow Bluetooth one. 0 means no extra delay.")]:
                 srow = QHBoxLayout()
                 srow.addWidget(QLabel(text))
-                slider = QSlider(Qt.Horizontal)
+                slider = NoWheelSlider(Qt.Horizontal)
                 slider.setRange(0, top); slider.setValue(start)
                 slider.setMinimumHeight(36)
-                value = QLabel(str(start)); value.setMinimumWidth(38)
+                value = QLabel(str(slider.value())); value.setMinimumWidth(38)
                 slider.valueChanged.connect(
                     lambda v, lab=value: lab.setText(str(v)))
                 srow.addWidget(slider, 1); srow.addWidget(value)
@@ -581,16 +639,29 @@ class MainWindow(QMainWindow):
             self.rows[sink.name] = {"use": use, "role": role, **sliders}
             use.toggled.connect(lambda _c: self._sync_room())
             role.currentTextChanged.connect(lambda _t: self._sync_room())
+            timer = QTimer(sliders["volume"]); timer.setSingleShot(True)
+            timer.timeout.connect(
+                lambda s=sink, sl=sliders["volume"]: self._apply_volume(s, sl))
+            sliders["volume"].valueChanged.connect(
+                lambda _v, t=timer: (t.start(300), self._sync_room()))
             self.speaker_box.addWidget(card)
         self.speaker_box.addStretch(1)
 
     def test_sound(self, sink):
+        slider = self.rows[sink.name]["volume"]
+        note = ""
+        if slider.value() == 0:
+            slider.setValue(60)
+            note = "Volume was 0, so I set it to 60. "
+        percent = slider.value()
         path = core.make_tone_wav(os.path.join(
             tempfile.gettempdir(), "multitooth-test.wav"))
-        self.status("Playing a test sound on %s." % sink.description)
-        self._bg(lambda: self.audio.play_file(path, sink.name),
+        self.status("%sUnmuting %s, setting volume %d, playing two beeps."
+                    % (note, sink.plain_name, percent))
+        self._bg(lambda: self.audio.play_test(path, sink.name, percent),
                  lambda _r, e: self._error(e) if e else
-                 self.status("That was %s." % sink.description))
+                 self.status("%sThat was %s at volume %d."
+                             % (note, sink.plain_name, percent)))
 
     def sync_clicks(self):
         if not self.running:
@@ -605,10 +676,37 @@ class MainWindow(QMainWindow):
                  lambda _r, e: self._error(e) if e else None)
 
     # ------------------------------------------------------------- start/stop
+    def _missing(self):
+        """Everything Start still needs, in plain words, all at once."""
+        setups = self.setups()
+        names = {s.name: s.plain_name for s in self.sinks}
+        missing = []
+        if not setups:
+            missing.append("tick Use this speaker for at least one "
+                           "speaker on the Speakers tab")
+        for s in setups:
+            if not s.role:
+                missing.append("give %s a job, like Front or Rear"
+                               % names.get(s.sink, s.sink))
+            if s.volume == 0:
+                missing.append("turn %s volume up, it is 0"
+                               % names.get(s.sink, s.sink))
+        if not self.mode():
+            missing.append("pick how you want the sound split on the "
+                           "Room tab")
+        return missing
+
     def start(self):
         if self.running:
             return
         mode, setups = self.mode(), self.setups()
+        missing = self._missing()
+        if missing:
+            self.status("Still needed: " + "; ".join(missing) + ".")
+            self.tabs.setCurrentIndex(
+                2 if any("Speakers tab" in m or "job" in m or "volume" in m
+                         for m in missing) else 0)
+            return
         try:
             core.plan_commands(mode, setups)
         except Exception as e:
@@ -625,7 +723,7 @@ class MainWindow(QMainWindow):
             core.save_config({"mode": mode, "speakers": [
                 {"sink": s.sink, "role": s.role, "volume": s.volume,
                  "delay_ms": s.delay_ms} for s in setups]}, self.config_dir)
-            names = {s.name: s.description for s in self.sinks}
+            names = {s.name: s.plain_name for s in self.sinks}
             self.status("Playing through: %s. %d thing(s) already playing "
                         "were moved over. If a movie stays on one speaker, "
                         "pause it and play it again."

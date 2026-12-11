@@ -162,3 +162,29 @@ Sandbox has no pactl, PipeWire, PulseAudio or Bluetooth, so routing
 and pairing are mock-tested only. Only Joshua's PC can prove: real
 pairing, two A2DP speakers at once on his adapter, PipeWire-Pulse
 module loads and realised delay, players sending 5.1, and stutter.
+
+## v1.0.3 real-PC audit
+
+Photo evidence, 2026-12-10: no visible tick box on either speaker,
+both volumes 0, test sound claimed success, raw hardware name.
+Proven by probe renders in this sandbox: with the app stylesheet
+and no QCheckBox/QRadioButton indicator rules, Qt draws NOTHING for
+an unchecked indicator (checked shows only a tick or dot). That is
+the invisible selection, fully reproduced. Indicators are now
+drawn in the stylesheet, 26 and 24 px amber, filled when checked,
+and a GUI test counts amber pixels in the rendered widget.
+
+Volume 0: initial 80 renders correctly, so it was not the default.
+Probed mechanism: a plain QSlider accepts the mouse wheel and moves
+3 points a notch, and the job combo changes one entry a notch. The
+sliders span the whole card in a scroll area, so scrolling the tab
+turns speakers down while the page does not move. That fits the
+photo and is a real defect either way; the exact hand movement on
+his PC is not claimed as proven. Wheel is now ignored by sliders
+and combos and reaches the scroll area. Volumes read the real sink
+level from pactl JSON or text, unversioned v1.0 zero volumes are
+ignored once (config version 2 keeps a deliberate later 0), live
+slider changes apply to the sink, Test sound unmutes and sets the
+level before two stereo beeps with a wake-up silence, and Start
+pins the virtual sink at 100 percent unmuted and checks every
+pactl volume command (v1.0 ignored those return codes).

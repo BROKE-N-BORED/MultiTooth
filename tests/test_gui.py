@@ -34,7 +34,8 @@ def setUpModule():
     _qsettings_dir = tempfile.mkdtemp(prefix="multitooth-qsettings-")
     QSettings.setDefaultFormat(QSettings.IniFormat)
     QSettings.setPath(QSettings.IniFormat, QSettings.UserScope, _qsettings_dir)
-    QApplication.instance() or QApplication([])
+    qapp = QApplication.instance() or QApplication([])
+    qapp.setStyleSheet(app.STYLE)   # the real stylesheet, indicators included
 
 
 if HAVE_PYSIDE:
@@ -61,9 +62,12 @@ if HAVE_PYSIDE:
         def __init__(self):
             self.started = []
             self.stopped = 0
+            self.volumes = []
+            self.tests = []
 
         def sinks(self):
-            return [core.Sink(ALSA, "Built-in Audio Analog Stereo", False),
+            return [core.Sink(ALSA, "Family 17h/19h HD Audio Controller "
+                                    "Analog Stereo", False, volume=65),
                     core.Sink(BT, "Living Room Speaker", True)]
 
         def cleanup_leftovers(self):
@@ -79,19 +83,26 @@ if HAVE_PYSIDE:
             return []
 
         def set_volume(self, sink, percent):
-            pass
+            self.volumes.append((sink, percent))
 
         def play_file(self, path, sink):
             pass
 
+        def play_test(self, path, sink, percent):
+            self.tests.append((path, sink, percent))
+
 
 @unittest.skipUnless(HAVE_PYSIDE, "PySide6 is not installed")
 class GuiTests(unittest.TestCase):
-    def make_window(self, saved=None):
+    def make_window(self, saved=None, raw_saved=None):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         if saved is not None:
             core.save_config(saved, tmp.name)
+        if raw_saved is not None:      # an old unversioned config, as on disk
+            import json
+            with open(os.path.join(tmp.name, "config.json"), "w") as f:
+                json.dump(raw_saved, f)
         audio = FakeAudio()
         window = app.MainWindow(bluetooth=FakeBluetooth(), audio=audio,
                                 config_dir=tmp.name)
@@ -168,29 +179,31 @@ class GuiTests(unittest.TestCase):
         w.rows[BT]["use"].setChecked(True)
         w.rows[BT]["role"].setCurrentText("Rear")
         self.assertEqual(w.room.placed,
-                         [("Front", "Built-in Audio Analog Stereo"),
+                         [("Front", "Computer speakers"),
                           ("Rear", "Living Room Speaker")])
         w.room.repaint()                           # painting must not blow up
         w.rows[BT]["use"].setChecked(False)
         self.assertEqual(w.room.placed,
-                         [("Front", "Built-in Audio Analog Stereo")])
+                         [("Front", "Computer speakers")])
 
     def test_start_validation_error_shows_plain_status(self):
         w, audio = self.make_window()
         w.start()                                  # nothing picked at all
-        self.assertIn("Pick how you want the sound split",
+        self.assertIn("Still needed", w.status_label.text())
+        self.assertIn("tick Use this speaker", w.status_label.text())
+        self.assertIn("pick how you want the sound split",
                       w.status_label.text())
         self.assertEqual(audio.started, [])
         self.assertFalse(w.running)
 
         w.mode_buttons["movie"].setChecked(True)
         w.start()                                  # mode, but no speakers
-        self.assertIn("Pick at least one speaker", w.status_label.text())
+        self.assertIn("at least one speaker", w.status_label.text())
         self.assertEqual(audio.started, [])
 
         w.rows[BT]["use"].setChecked(True)
         w.start()                                  # speaker, but no job
-        self.assertIn("Pick a job", w.status_label.text())
+        self.assertIn("give Living Room Speaker a job", w.status_label.text())
         self.assertEqual(audio.started, [])
         self.assertFalse(w.running)
 
@@ -228,6 +241,86 @@ class GuiTests(unittest.TestCase):
         self.assertEqual(w.unnamed_btn.text(), "Hide them again")
         w.unnamed_btn.click()
         self.assertEqual(w.bt_list.count(), 3)
+
+    def _amber_pixels(self, widget):
+        image = widget.grab().toImage()
+        return sum(1 for y in range(image.height())
+                   for x in range(min(44, image.width()))
+                   if image.pixelColor(x, y).name() == "#d9a45c")
+
+    def test_tick_boxes_and_radios_are_actually_visible_pixels(self):
+        # v1.0 on a real Mint PC drew no unchecked box at all. Widget
+        # state said a checkbox existed; the pixels said otherwise.
+        w, _ = self.make_window()
+        w.show(); w.tabs.setCurrentIndex(2)
+        QApplication.processEvents()
+        box = w.rows[ALSA]["use"]
+        self.assertEqual(box.text(), "Use this speaker")
+        self.assertGreaterEqual(box.minimumHeight(), 44)
+        self.assertGreater(self._amber_pixels(box), 40)      # amber outline
+        box.setChecked(True); QApplication.processEvents()
+        self.assertGreater(self._amber_pixels(box), 400)     # filled amber
+        w.tabs.setCurrentIndex(0); QApplication.processEvents()
+        radio = w.mode_buttons["movie"]
+        self.assertGreater(self._amber_pixels(radio), 30)
+        radio.setChecked(True); QApplication.processEvents()
+        self.assertGreater(self._amber_pixels(radio), 250)
+
+    def test_plain_names_and_real_starting_volumes(self):
+        w, _ = self.make_window()
+        texts = [x.text() for x in w.findChildren(QLabel)]
+        self.assertIn("Computer speakers", texts)
+        self.assertIn("Family 17h/19h HD Audio Controller Analog Stereo",
+                      texts)       # hardware kept, small and secondary
+        self.assertIn("Living Room Speaker  [Bluetooth]", texts)
+        self.assertEqual(w.rows[ALSA]["volume"].value(), 65)  # real sink level
+        self.assertEqual(w.rows[BT]["volume"].value(), 80)    # unknown, not 0
+
+    def test_broken_v1_zero_volumes_recovered_deliberate_zero_kept(self):
+        old = {"mode": "movie", "speakers": [
+            {"sink": ALSA, "role": "Front", "volume": 0, "delay_ms": 0},
+            {"sink": BT, "role": "Rear", "volume": 0, "delay_ms": 0}]}
+        w, _ = self.make_window(raw_saved=old)
+        self.assertEqual(w.rows[ALSA]["volume"].value(), 65)
+        self.assertEqual(w.rows[BT]["volume"].value(), 80)
+        # A current config saying 0 was saved on purpose. Keep it, and
+        # Start says exactly why it will not play silence.
+        w2, audio = self.make_window(saved=old)
+        self.assertEqual(w2.rows[BT]["volume"].value(), 0)
+        w2.start()
+        self.assertIn("turn Living Room Speaker volume up, it is 0",
+                      w2.status_label.text())
+        self.assertEqual(audio.started, [])
+
+    def test_mouse_wheel_cannot_zero_volume_or_change_job(self):
+        from PySide6.QtCore import QPoint, QPointF, Qt
+        from PySide6.QtGui import QWheelEvent
+        w, _ = self.make_window()
+        slider, combo = w.rows[ALSA]["volume"], w.rows[ALSA]["role"]
+        for widget in (slider, combo):
+            for _i in range(30):
+                event = QWheelEvent(QPointF(50, 10), QPointF(50, 10),
+                                    QPoint(0, 0), QPoint(0, -120),
+                                    Qt.NoButton, Qt.NoModifier,
+                                    Qt.NoScrollPhase, False)
+                QApplication.sendEvent(widget, event)
+                self.assertFalse(event.isAccepted())  # page scrolls instead
+        self.assertEqual(slider.value(), 65)
+        self.assertEqual(combo.currentText(), "")
+
+    def test_test_sound_rescues_zero_and_uses_slider_level(self):
+        import time
+        w, audio = self.make_window()
+        w.rows[BT]["volume"].setValue(0)
+        w.test_sound(w.sinks[1])
+        for _i in range(200):
+            QApplication.processEvents()
+            if audio.tests:
+                break
+            time.sleep(0.01)
+        self.assertEqual(w.rows[BT]["volume"].value(), 60)
+        self.assertEqual([(s, v) for _p, s, v in audio.tests], [(BT, 60)])
+        self.assertIn("Volume was 0", w.status_label.text())
 
 
 if __name__ == "__main__":

@@ -1,5 +1,30 @@
 # MultiTooth Changelog
 
+## v1.0.3, 2026-12-10
+
+Speakers tab fix from the first real Mint PC, where none of it
+worked. The tick boxes were invisible: the app stylesheet had no
+indicator rules, so Qt drew no box at all for an unchecked checkbox
+or radio button. Now every speaker has a big amber Use this speaker
+box, filled when on, and the Room choices have big circles. Checked
+by rendered pixels in the tests, not just widget state.
+
+Volume can no longer be silently zeroed by scrolling. The sliders
+used to eat the mouse wheel and move while the page sat still; now
+the wheel scrolls the page and never changes a slider or a job.
+Volumes start at each speaker's real current level, broken zero
+volumes saved by v1.0 are ignored once, and moving a volume slider
+changes the real speaker right away.
+
+Test sound actually tests: it unmutes that speaker, sets the slider
+level, then plays two clear stereo beeps after a short wake-up
+silence, instead of one short quiet tone a sleeping Bluetooth
+speaker could swallow. A zero slider is set to 60 and the app says
+so. Start unmutes and pins its own combined output, checks every
+volume command instead of ignoring failures, and says exactly what
+is still missing instead of one vague error. Computer speakers are
+called Computer speakers, with the hardware name small underneath.
+
 ## v1.0.2, 2026-12-10
 
 Device list fix from the first real Mint PC, plus the v1.0.1

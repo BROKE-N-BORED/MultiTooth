@@ -220,10 +220,65 @@ class Sink:
     name: str
     description: str
     bluetooth: bool = False
+    volume: object = None          # real current percent, or None
+    muted: bool = False
+
+    @property
+    def plain_name(self):
+        return plain_sink_name(self.name, self.description, self.bluetooth)
 
 
 def _is_bt(name, desc=""):
     return name.startswith(("bluez_", "bluez-")) or "bluetooth" in desc.lower()
+
+
+def plain_sink_name(name, description="", bluetooth=False):
+    """A name a person can act on. The hardware description stays
+    available as small secondary text, never as the headline.
+
+    Joshua's PC, 2026-12-10: "Family 17h/19h HD Audio Controller
+    Analog Stereo" is his computer speakers. Say so.
+    """
+    low = (name or "").lower()
+    desc = (description or "").strip()
+    dlow = desc.lower()
+    if bluetooth:
+        return desc if desc and not desc.startswith("bluez") \
+            else "Bluetooth speaker"
+    if "headphone" in low + dlow or "headset" in low + dlow:
+        return "Headphones"
+    if "hdmi" in low or "displayport" in low or "hdmi" in dlow:
+        return "TV or monitor"
+    if "iec958" in low or "spdif" in low + dlow or "digital" in low:
+        return "Digital output"
+    if "usb" in low:
+        return "USB speakers"
+    if (low.startswith("alsa_output") or "analog" in low
+            or "built-in" in dlow or "hd audio" in dlow
+            or "audio controller" in dlow):
+        return "Computer speakers"
+    return desc or "Speakers"
+
+
+def _clamp_volume(value):
+    try:
+        return max(0, min(100, int(value)))
+    except (TypeError, ValueError):
+        return None
+
+
+def _json_volume(volume):
+    """pactl JSON: {"front-left": {"value_percent": "75%"}, ...}"""
+    if not isinstance(volume, dict):
+        return None
+    percents = []
+    for channel in volume.values():
+        if isinstance(channel, dict):
+            raw = str(channel.get("value_percent", "")).strip().rstrip("%")
+            value = _clamp_volume(raw)
+            if value is not None:
+                percents.append(value)
+    return max(percents) if percents else None
 
 
 def parse_sinks_json(text):
@@ -234,24 +289,36 @@ def parse_sinks_json(text):
         if not name or name == VIRTUAL or name.startswith(VIRTUAL + "_"):
             continue
         desc = s.get("description") or name
-        out.append(Sink(name, desc, _is_bt(name, desc)))
+        out.append(Sink(name, desc, _is_bt(name, desc),
+                        _json_volume(s.get("volume")),
+                        bool(s.get("mute", False))))
     return out
 
 
 def parse_sinks_text(text):
-    out, name, desc = [], None, None
+    out = []
+    name = desc = None
+    volume, muted = None, False
 
     def flush():
         if name and name != VIRTUAL and not name.startswith(VIRTUAL + "_"):
-            out.append(Sink(name, desc or name, _is_bt(name, desc or "")))
+            out.append(Sink(name, desc or name, _is_bt(name, desc or ""),
+                            volume, muted))
     for line in text.splitlines():
         s = line.strip()
         if re.match(r"Sink #\d+$", s):
-            flush(); name = desc = None
+            flush(); name = desc = None; volume, muted = None, False
         elif s.startswith("Name:"):
             name = s[5:].strip()
         elif s.startswith("Description:"):
             desc = s[12:].strip()
+        elif s.startswith("Mute:"):
+            muted = s[5:].strip().lower() == "yes"
+        elif s.startswith("Volume:"):
+            # Not "Base Volume:". Per-channel percents, loudest wins.
+            found = [_clamp_volume(v) for v in re.findall(r"(\d+)%", s)]
+            found = [v for v in found if v is not None]
+            volume = max(found) if found else None
     flush()
     return out
 
@@ -309,6 +376,9 @@ def plan_commands(mode, setups):
             raise AudioError("Delay must be between 0 and 1000 ms.")
         if not 0 <= s.volume <= 100:
             raise AudioError("Volume must be between 0 and 100.")
+        if s.volume == 0:
+            raise AudioError("A ticked speaker has volume 0, so Start "
+                             "would be silent. Turn it up first.")
     if mode == "surround":
         cmap, channels, roles = ("front-left,front-right,front-center,lfe,"
                                  "rear-left,rear-right"), 6, _SURROUND_ROLES
@@ -416,9 +486,13 @@ class Audio:
                 modules.append(index)
                 self._save_state({"modules": modules,
                                   "previous_default": previous})
+            # The combined output itself can come back muted or at 0
+            # from a remembered state, and then every speaker is
+            # silent while Start claims success. Pin it, and check
+            # every command instead of ignoring failures.
+            self.prepare_sink(VIRTUAL, 100)
             for s in setups:
-                self._pactl("set-sink-volume", s.sink, "%d%%" % s.volume)
-                self._pactl("set-sink-mute", s.sink, "0")
+                self.prepare_sink(s.sink, s.volume)
             rc, out, err = self._pactl("set-default-sink", VIRTUAL)
             if rc != 0:
                 raise AudioError("Made the combined output but could not "
@@ -464,48 +538,83 @@ class Audio:
             return True
         return False
 
+    def _must(self, argv, plain):
+        rc, out, err = self.run(argv)
+        if rc != 0:
+            raise AudioError(plain, " ".join(argv) + "\n"
+                             + (out + err).strip())
+        return out
+
+    def prepare_sink(self, sink, percent):
+        """Unmute and set a real level, or say exactly what failed."""
+        self._must(["pactl", "set-sink-mute", sink, "0"],
+                   "The sound system would not unmute that speaker.")
+        self._must(["pactl", "set-sink-volume", sink,
+                    "%d%%" % int(percent)],
+                   "The sound system would not set that speaker volume.")
+
     def set_volume(self, sink, percent):
-        self._pactl("set-sink-volume", sink, "%d%%" % int(percent))
+        self.prepare_sink(sink, percent)
 
     def play_file(self, path, sink):
-        rc, out, err = self.run(["paplay", "--device=" + sink, path],
-                                timeout=30)
+        argv = ["paplay", "--device=" + sink, path]
+        rc, out, err = self.run(argv, timeout=30)
         if rc != 0:
             raise AudioError("Could not play the test sound on that speaker.",
-                             (out + err).strip())
+                             " ".join(argv) + "\n" + (out + err).strip())
+
+    def play_test(self, path, sink, percent):
+        """A test that proves something: that speaker, unmuted, at the
+        slider level, then the sound. v1.0 just ran paplay, so a muted
+        or zero speaker tested as silence with a success message."""
+        self.prepare_sink(sink, percent)
+        self.play_file(path, sink)
 
 
 # --------------------------------------------------------------- test sounds
-def make_tone_wav(path, freq=660, seconds=0.7):
-    rate = 48000
-    frames = b"".join(
-        struct.pack("<h", int(12000 * math.sin(2 * math.pi * freq * i / rate)
-                              * min(1, i / 2000, (rate * seconds - i) / 2000)))
-        for i in range(int(rate * seconds)))
+def _write_stereo(path, samples, rate=48000):
     with wave.open(path, "wb") as w:
-        w.setnchannels(1); w.setsampwidth(2); w.setframerate(rate)
-        w.writeframes(frames)
+        w.setnchannels(2); w.setsampwidth(2); w.setframerate(rate)
+        w.writeframes(b"".join(struct.pack("<hh", s, s) for s in samples))
     return path
+
+
+def make_tone_wav(path, freq=660):
+    """Two clear stereo beeps after a short silence. The silence opens
+    the stream first: a sleeping Bluetooth speaker can eat most of a
+    0.7 second mono tone just waking up, which is what v1.0 shipped."""
+    rate = 48000
+    samples = [0] * int(rate * 0.35)
+    for beep in range(2):
+        n = int(rate * 0.7)
+        samples += [int(20000 * math.sin(2 * math.pi * freq * i / rate)
+                        * min(1, i / 2000, (n - i) / 2000))
+                    for i in range(n)]
+        if beep == 0:
+            samples += [0] * int(rate * 0.2)
+    return _write_stereo(path, samples, rate)
 
 
 def make_click_wav(path, clicks=6, gap=0.6):
-    """Sharp clicks, one every 0.6 s: if two speakers are out of sync
-    you hear a double click instead of one."""
+    """Sharp stereo clicks, one every 0.6 s, after a wake-up silence:
+    if two speakers are out of sync you hear a double click."""
     rate = 48000
-    samples = [0] * int(rate * gap * clicks)
+    lead = int(rate * 0.4)
+    samples = [0] * (lead + int(rate * gap * clicks))
     for c in range(clicks):
-        start = int(c * gap * rate)
+        start = lead + int(c * gap * rate)
         for i in range(int(rate * 0.02)):
-            samples[start + i] = int(16000 * math.sin(2 * math.pi * 1500 * i / rate)
+            samples[start + i] = int(20000 * math.sin(2 * math.pi * 1500 * i / rate)
                                      * (1 - i / (rate * 0.02)))
-    with wave.open(path, "wb") as w:
-        w.setnchannels(1); w.setsampwidth(2); w.setframerate(rate)
-        w.writeframes(b"".join(struct.pack("<h", s) for s in samples))
-    return path
+    return _write_stereo(path, samples, rate)
 
 
 # -------------------------------------------------------------------- config
+CONFIG_VERSION = 2     # 1 (unversioned) could save wheel-zeroed volumes
+
+
 def save_config(config, config_dir=CONFIG_DIR):
+    config = dict(config, version=CONFIG_VERSION)
     os.makedirs(config_dir, exist_ok=True)
     path = os.path.join(config_dir, "config.json")
     tmp = path + ".tmp"
