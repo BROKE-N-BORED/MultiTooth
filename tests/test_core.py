@@ -453,5 +453,118 @@ class ConfigAndSoundTests(unittest.TestCase):
                 self.assertEqual(set(samples[start + 2000:start + 20000]), {0})
 
 
+import installer  # noqa: E402
+from unittest import mock  # noqa: E402
+
+
+class FakeInstallRunner:
+    """A stock Mint in miniature: ensurepip may be missing, one
+    pkexec call installs it, a venv made without it has python
+    but no pip (exactly what v1.0 left on a real PC)."""
+
+    def __init__(self, ensurepip=True, pkexec_heals=True):
+        self.calls = []
+        self.ensurepip = ensurepip
+        self.pkexec_heals = pkexec_heals
+        self.pip_pythons = set()
+
+    def __call__(self, cmd):
+        cmd = list(cmd)
+        self.calls.append(cmd)
+        if cmd[1:3] == ["-m", "ensurepip"]:
+            return (0, "pip 24.0") if self.ensurepip else (1, "No module named ensurepip")
+        if cmd[0] == "pkexec":
+            if self.pkexec_heals:
+                self.ensurepip = True
+            return 0, ""
+        if cmd[1:3] == ["-m", "venv"]:
+            python = os.path.join(cmd[-1], "bin", "python")
+            os.makedirs(os.path.dirname(python), exist_ok=True)
+            pathlib.Path(python).write_text("")
+            if self.ensurepip:
+                self.pip_pythons.add(python)
+                return 0, ""
+            self.pip_pythons.discard(python)
+            return 1, "Error: ensurepip is not available"
+        if cmd[1:3] == ["-m", "pip"]:
+            return (0, "pip 24.0") if cmd[0] in self.pip_pythons else (1, "No module named pip")
+        return 0, ""
+
+
+import pathlib  # noqa: E402
+
+
+class InstallerTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.venv = os.path.join(self.tmp.name, "venv")
+        self.python = os.path.join(self.venv, "bin", "python")
+        patcher = mock.patch.object(installer.shutil, "which",
+                                    return_value="/usr/bin/pkexec")
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.addCleanup(self.tmp.cleanup)
+
+    def broken_venv(self):
+        os.makedirs(os.path.dirname(self.python))
+        pathlib.Path(self.python).write_text("broken")
+
+    def ensure(self, runner, missing=()):
+        return installer.ensure_venv(self.venv, missing, runner=runner,
+                                     say_fn=lambda *a, **k: None)
+
+    def test_venv_package_computed_never_hardcoded(self):
+        self.assertEqual(installer.venv_package(12), "python3.12-venv")
+        self.assertEqual(installer.venv_package(13), "python3.13-venv")
+        self.assertEqual(installer.venv_package(),
+                         "python3.%d-venv" % sys.version_info.minor)
+
+    def test_ensurepip_checked_for_real_not_venv_help(self):
+        r = FakeInstallRunner(ensurepip=False)
+        self.assertFalse(installer.ensurepip_ok(runner=r))
+        self.assertNotIn("--help", [a for c in r.calls for a in c])
+
+    def test_broken_venv_and_missing_ensurepip_heal_in_one_pkexec(self):
+        self.broken_venv()
+        r = FakeInstallRunner(ensurepip=False)
+        self.assertIsNone(self.ensure(r, ["pulseaudio-utils"]))
+        pk = [c for c in r.calls if c[0] == "pkexec"]
+        self.assertEqual(len(pk), 1)
+        cmd = pk[0][-1]
+        self.assertTrue(cmd.startswith("apt-get update && "))
+        self.assertIn("DEBIAN_FRONTEND=noninteractive", cmd)
+        self.assertIn("pulseaudio-utils", cmd)
+        self.assertIn(installer.venv_package(), cmd)
+        self.assertIn("python3-venv", cmd)  # fallback name, same call
+        self.assertTrue(installer.venv_has_pip(self.python, runner=r))
+
+    def test_broken_venv_recreated_even_when_ensurepip_present(self):
+        self.broken_venv()
+        r = FakeInstallRunner(ensurepip=True)
+        self.assertIsNone(self.ensure(r))
+        self.assertEqual([c for c in r.calls if c[0] == "pkexec"], [])
+        self.assertTrue(installer.venv_has_pip(self.python, runner=r))
+
+    def test_good_venv_is_kept(self):
+        self.broken_venv()
+        r = FakeInstallRunner()
+        r.pip_pythons.add(self.python)
+        self.assertIsNone(self.ensure(r))
+        self.assertEqual([c for c in r.calls if c[1:3] == ["-m", "venv"]], [])
+
+    def test_missing_piece_error_never_blames_the_internet(self):
+        self.broken_venv()
+        r = FakeInstallRunner(ensurepip=False, pkexec_heals=False)
+        err = self.ensure(r)
+        self.assertIn("not an internet problem", err)
+        self.assertIn(installer.venv_package(), err)
+        self.assertNotIn("Check the internet", err)
+
+    def test_download_failure_is_its_own_message(self):
+        src = pathlib.Path(installer.__file__).read_text()
+        self.assertIn("did not download. Check the internet", src)
+        self.assertIn("PySide6-Essentials", src)
+
+
 if __name__ == "__main__":
     unittest.main()

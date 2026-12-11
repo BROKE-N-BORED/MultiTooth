@@ -1,5 +1,16 @@
 # MultiTooth Changelog
 
+## v1.0.1, 2026-12-10
+
+Installer fix from the first real Mint PC. v1.0 checked the wrong
+thing, so on a stock Mint it made an app folder with no pip in it,
+then blamed the internet, and running it again hit the same broken
+folder. Now the installer checks for real, installs the one free
+system piece it needs with the normal password window, and removes
+and recreates a broken folder by itself. If v1.0 failed with
+"No module named pip", just run this installer. The window toolkit
+download is also smaller now. The app itself is unchanged.
+
 ## v1.0, 2026-12-10
 
 First version. Play one movie or song through more than one speaker
