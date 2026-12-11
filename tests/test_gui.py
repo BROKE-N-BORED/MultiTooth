@@ -104,7 +104,7 @@ class GuiTests(unittest.TestCase):
         self.assertEqual([w.tabs.tabText(i) for i in range(w.tabs.count())],
                          ["Room", "Bluetooth", "Speakers"])
         self.assertEqual(set(w.rows), {ALSA, BT})
-        self.assertEqual(w.bt_list.count(), 2)     # nothing hidden
+        self.assertEqual(w.bt_list.count(), 2)
         self.assertIn("Living Room Speaker", w.bt_list.item(0).text())
         self.assertFalse(w.running)
         self.assertFalse(w.stop_btn.isEnabled())
@@ -193,6 +193,41 @@ class GuiTests(unittest.TestCase):
         self.assertIn("Pick a job", w.status_label.text())
         self.assertEqual(audio.started, [])
         self.assertFalse(w.running)
+
+    def test_unnamed_junk_collapsed_with_real_count_and_toggle(self):
+        import re
+        w, _ = self.make_window()
+        w.devices = [
+            core.BTDevice("AA:BB:CC:DD:EE:01", "SoundBox Pro+",
+                          paired=True, audio=True),
+            core.BTDevice("AA:BB:CC:DD:EE:02", "", audio=True),
+            core.BTDevice("AA:BB:CC:DD:EE:05", "TY")] + [
+            core.BTDevice("22:4D:7E:E6:97:%02X" % i, "") for i in range(15)]
+        w._show_devices()
+        rows = [w.bt_list.item(i).text() for i in range(w.bt_list.count())]
+        self.assertEqual(len(rows), 3)
+        self.assertIn("SoundBox Pro+", rows[0])
+        self.assertIn("Unnamed speaker", rows[1])
+        self.assertIn("TY", rows[2])
+        for row in rows:     # no address, in either form, on the main list
+            self.assertIsNone(re.search(
+                r"[0-9A-Fa-f]{2}(?:[:-][0-9A-Fa-f]{2}){5}", row), row)
+        self.assertFalse(w.show_unnamed)
+        self.assertIn("15 unnamed devices hidden", w.unnamed_label.text())
+        self.assertIn("do not broadcast a name", w.unnamed_label.text())
+        self.assertEqual(w.unnamed_btn.text(), "Show them anyway")
+        # The row on screen is the device an action would use.
+        self.assertEqual(w.shown_devices[1].address, "AA:BB:CC:DD:EE:02")
+
+        w.unnamed_btn.click()
+        rows = [w.bt_list.item(i).text() for i in range(w.bt_list.count())]
+        self.assertEqual(len(rows), 18)
+        self.assertTrue(all(r.startswith("Unnamed device")
+                            for r in rows[3:]))
+        self.assertIn("22:4D:7E:E6:97:00", rows[3])  # secondary only
+        self.assertEqual(w.unnamed_btn.text(), "Hide them again")
+        w.unnamed_btn.click()
+        self.assertEqual(w.bt_list.count(), 3)
 
 
 if __name__ == "__main__":

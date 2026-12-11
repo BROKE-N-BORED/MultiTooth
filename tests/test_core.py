@@ -79,7 +79,7 @@ class BluetoothParsingTests(unittest.TestCase):
     def test_devices_lowercase_mac_and_missing_name(self):
         devices = core.parse_devices("Device aa:bb:cc:dd:ee:ff\n")
         self.assertEqual(devices[0].address, "AA:BB:CC:DD:EE:FF")
-        self.assertEqual(devices[0].name, "aa:bb:cc:dd:ee:ff")
+        self.assertEqual(devices[0].name, "")   # no name, not numbers
 
     def test_info_paired_connected_speaker_icon(self):
         info = core.parse_device_info(
@@ -91,7 +91,8 @@ class BluetoothParsingTests(unittest.TestCase):
             "\tTrusted: yes\n"
             "\tConnected: yes\n")
         self.assertEqual(info, {"paired": True, "connected": True,
-                                "audio": True, "name": "Living Room Speaker"})
+                                "audio": True, "name": "Living Room Speaker",
+                                "alias": "Living Room Speaker"})
 
     def test_info_audio_sink_uuid_without_icon(self):
         info = core.parse_device_info(
@@ -114,7 +115,7 @@ class BluetoothParsingTests(unittest.TestCase):
         self.assertFalse(info["audio"])
         self.assertTrue(info["paired"] and info["connected"])
 
-    def test_devices_via_runner_audio_first_nothing_hidden(self):
+    def test_devices_via_runner_audio_first(self):
         infos = {
             "AA:BB:CC:DD:EE:FF": "\tName: Speaker\n\tIcon: audio-speakers\n"
                                  "\tPaired: yes\n\tConnected: yes\n",
@@ -133,6 +134,59 @@ class BluetoothParsingTests(unittest.TestCase):
         devices = core.Bluetooth(runner=runner).devices()
         self.assertEqual([d.name for d in devices], ["Speaker", "A Mouse"])
         self.assertTrue(devices[0].audio and devices[0].connected)
+
+    def test_unnamed_detection(self):
+        addr = "22:4D:7E:E6:97:8F"
+        for name in ("", "   ", "22-4D-7E-E6-97-8F", "22:4d:7e:e6:97:8f",
+                     "22:4D:7E:E6:97:8F", "AA-BB-CC-DD-EE-FF"):
+            with self.subTest(name=name):
+                self.assertTrue(core.is_unnamed(name, addr))
+        for name in ("SoundBox Pro+", "TY", "Speaker 22-4D"):
+            with self.subTest(name=name):
+                self.assertFalse(core.is_unnamed(name, addr))
+
+    def test_real_name_or_alias_wins_over_address_alias(self):
+        addr = "22:4D:7E:E6:97:8F"
+        self.assertEqual(core.real_device_name(addr, "22-4D-7E-E6-97-8F",
+                                               "Kitchen Speaker"),
+                         "Kitchen Speaker")
+        self.assertEqual(core.real_device_name(addr, "My Speaker",
+                                               "Factory Name"), "My Speaker")
+        self.assertEqual(core.real_device_name(addr, "22-4D-7E-E6-97-8F"), "")
+
+    def test_photo_shaped_list_hides_only_unnamed_junk(self):
+        # The shape of Joshua's 2026-12-10 photo, addresses invented.
+        junk = [core.BTDevice("22:4D:7E:E6:97:%02X" % i, "")
+                for i in range(15)]
+        devices = [core.BTDevice("AA:BB:CC:DD:EE:01", "SoundBox Pro+",
+                                 paired=True, audio=True),
+                   core.BTDevice("AA:BB:CC:DD:EE:02", "", audio=True),
+                   core.BTDevice("AA:BB:CC:DD:EE:03", "", paired=True),
+                   core.BTDevice("AA:BB:CC:DD:EE:04", "", connected=True),
+                   core.BTDevice("AA:BB:CC:DD:EE:05", "TY"),
+                   core.BTDevice("AA:BB:CC:DD:EE:06", "TY")] + junk
+        shown, hidden = core.split_devices(devices)
+        self.assertEqual([d.display_name for d in shown],
+                         ["SoundBox Pro+", "Unnamed speaker",
+                          "Unnamed device", "Unnamed device", "TY", "TY"])
+        self.assertEqual(len(hidden), 15)
+        for d in shown:      # never numbers as a name on the main list
+            self.assertFalse(core.is_unnamed(d.display_name, d.address))
+
+    def test_unnamed_info_alias_does_not_become_a_name(self):
+        def runner(cmd, timeout=20):
+            if cmd == ["bluetoothctl", "devices"]:
+                return 0, ("Device 22:4D:7E:E6:97:8F 22-4D-7E-E6-97-8F\n"
+                           "Device AA:BB:CC:DD:EE:FF SoundBox Pro+\n"), ""
+            if cmd[2].startswith("22:"):
+                return 0, "\tAlias: 22-4D-7E-E6-97-8F\n\tPaired: no\n", ""
+            return 0, ("\tName: SoundBox Pro+\n\tAlias: SoundBox Pro+\n"
+                       "\tIcon: audio-speakers\n\tPaired: yes\n"), ""
+        devices = core.Bluetooth(runner=runner).devices()
+        shown, hidden = core.split_devices(devices)
+        self.assertEqual([d.display_name for d in shown], ["SoundBox Pro+"])
+        self.assertEqual(len(hidden), 1)
+        self.assertEqual(hidden[0].name, "")
 
 
 # -------------------------------------------------------------------- sinks

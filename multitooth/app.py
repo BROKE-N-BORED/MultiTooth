@@ -191,6 +191,8 @@ class MainWindow(QMainWindow):
         self.audio = audio or core.Audio(config_dir=config_dir)
         self.config_dir = config_dir
         self.devices, self.sinks, self.rows = [], [], {}
+        self.shown_devices = []
+        self.show_unnamed = False      # junk starts out of the way
         self.running = False
         self.last_detail = ""
         self._workers = []
@@ -317,10 +319,18 @@ class MainWindow(QMainWindow):
         lay.addWidget(_label("Put a speaker in pairing mode, press Scan, "
                              "click its name, then press Pair. Speakers you "
                              "already paired in Mint settings show up here "
-                             "too. Audio devices are listed first and "
-                             "nothing is hidden."))
+                             "too. Audio devices are listed first. "
+                             "Devices with no name are kept out of the "
+                             "way below."))
         self.bt_list = QListWidget()
         lay.addWidget(self.bt_list, 1)
+        hidden_row = QHBoxLayout()
+        self.unnamed_label = _label("", hint=True)
+        self.unnamed_btn = _button("Show them anyway",
+                                   self._toggle_unnamed)
+        hidden_row.addWidget(self.unnamed_label, 1)
+        hidden_row.addWidget(self.unnamed_btn)
+        lay.addLayout(hidden_row)
         row = QHBoxLayout()
         for text, fn in [("Scan", self.scan), ("Pair", self.pair),
                          ("Connect", self.connect),
@@ -405,18 +415,43 @@ class MainWindow(QMainWindow):
             ("[x] " if done else "[ ] ") + text for done, text in steps))
 
     # ------------------------------------------------------------- Bluetooth
+    def _toggle_unnamed(self):
+        self.show_unnamed = not self.show_unnamed
+        self._show_devices()
+
     def _show_devices(self):
         self.bt_list.clear()
-        for d in self.devices:
+        shown, hidden = core.split_devices(self.devices)
+        self.shown_devices = shown + (hidden if self.show_unnamed else [])
+        for d in self.shown_devices:
             kind = "speaker / audio" if d.audio else "other device"
             state = ("connected" if d.connected else
                      "paired" if d.paired else "not paired")
-            item = QListWidgetItem("%s   (%s, %s)" % (d.name, kind, state))
+            text = "%s   (%s, %s)" % (d.display_name, kind, state)
+            if self.show_unnamed and d in hidden:
+                # Only in this revealed view, and only so rows can be
+                # told apart. The address is never the name.
+                text += "   " + d.address
+            item = QListWidgetItem(text)
             item.setFlags(item.flags() & ~Qt.ItemIsUserCheckable)
             self.bt_list.addItem(item)
-        if not self.devices:
-            self.bt_list.addItem("No Bluetooth devices found yet. Put a "
-                                 "speaker in pairing mode and press Scan.")
+        if not self.shown_devices:
+            self.bt_list.addItem("No named Bluetooth devices found yet. "
+                                 "Put a speaker in pairing mode and "
+                                 "press Scan.")
+        count = len(hidden)
+        self.unnamed_label.setVisible(bool(count))
+        self.unnamed_btn.setVisible(bool(count))
+        if count:
+            self.unnamed_label.setText(
+                "%d unnamed %s %s. %s not broadcast a name, so nobody "
+                "can tell what %s." % (
+                    count, "device" if count == 1 else "devices",
+                    "shown" if self.show_unnamed else "hidden",
+                    "It does" if count == 1 else "They do",
+                    "it is" if count == 1 else "they are"))
+            self.unnamed_btn.setText("Hide them again" if self.show_unnamed
+                                     else "Show them anyway")
 
     def refresh_bluetooth(self, quiet=False):
         try:
@@ -442,19 +477,19 @@ class MainWindow(QMainWindow):
 
     def _bt_action(self, fn, doing, done_text):
         row = self.bt_list.currentRow()
-        if row < 0 or row >= len(self.devices):
+        if row < 0 or row >= len(self.shown_devices):
             self.status("Click a device in the Bluetooth list first.")
             return
-        d = self.devices[row]
+        d = self.shown_devices[row]   # the row on screen, not the full list
         self._set_state("Working", "#d9a45c")
-        self.status("%s %s." % (doing, d.name))
+        self.status("%s %s." % (doing, d.display_name))
         def done(_r, error):
             self._set_state("Playing" if self.running else "Not playing",
                             "#7fc97f" if self.running else "#7d7390")
             if error:
                 self._error(error)
             else:
-                self.status(done_text % d.name)
+                self.status(done_text % d.display_name)
             self.refresh_bluetooth(quiet=True)
             self.refresh_speakers(quiet=True)
             self._sync_room()

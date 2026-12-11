@@ -52,8 +52,59 @@ class BTDevice:
     connected: bool = False
     audio: bool = False
 
+    @property
+    def unnamed(self):
+        return is_unnamed(self.name, self.address)
+
+    @property
+    def display_name(self):
+        if not self.unnamed:
+            return self.name.strip()
+        return "Unnamed speaker" if self.audio else "Unnamed device"
+
+    @property
+    def visible_by_default(self):
+        # A speaker he might need is never hidden, named or not.
+        return (not self.unnamed or self.audio or self.paired
+                or self.connected)
+
 
 _MAC = r"([0-9A-Fa-f]{2}(?::[0-9A-Fa-f]{2}){5})"
+_MAC_ANY = r"[0-9A-Fa-f]{2}(?:[:-][0-9A-Fa-f]{2}){5}"
+
+
+def is_unnamed(name, address=""):
+    """True when a device broadcasts no human name.
+
+    BlueZ fills the gap with the device address, usually with dashes
+    (22-4D-7E-E6-97-8F on Joshua's PC). That is not a name, and no
+    scan can turn it into one: the device simply does not send one.
+    """
+    text = (name or "").strip()
+    if not text:
+        return True
+    if re.fullmatch(_MAC_ANY, text):
+        return True
+    if address:
+        squash = lambda v: re.sub(r"[^0-9A-Fa-f]", "", v).lower()  # noqa: E731
+        if squash(text) == squash(address):
+            return True
+    return False
+
+
+def real_device_name(address, *candidates):
+    """First candidate that is an actual name, else empty."""
+    for candidate in candidates:
+        if candidate and not is_unnamed(candidate, address):
+            return candidate.strip()
+    return ""
+
+
+def split_devices(devices):
+    """(shown by default, unnamed junk kept out of the way)."""
+    shown = [d for d in devices if d.visible_by_default]
+    hidden = [d for d in devices if not d.visible_by_default]
+    return shown, hidden
 
 
 def parse_devices(text):
@@ -62,15 +113,17 @@ def parse_devices(text):
     for line in text.splitlines():
         m = re.match(r"\s*Device\s+" + _MAC + r"\s*(.*)$", line)
         if m:
-            name = m.group(2).strip() or m.group(1)
-            out.append(BTDevice(m.group(1).upper(), name))
+            address = m.group(1).upper()
+            out.append(BTDevice(address,
+                                real_device_name(address, m.group(2))))
     return out
 
 
 def parse_device_info(text):
     """`bluetoothctl info MAC` -> dict. Audio = speaker/headset icon or
     an Audio Sink / A2DP service line."""
-    info = {"paired": False, "connected": False, "audio": False, "name": ""}
+    info = {"paired": False, "connected": False, "audio": False,
+            "name": "", "alias": ""}
     for line in text.splitlines():
         s = line.strip()
         low = s.lower()
@@ -80,6 +133,8 @@ def parse_device_info(text):
             info["connected"] = low.endswith("yes")
         elif low.startswith("name:"):
             info["name"] = s[5:].strip()
+        elif low.startswith("alias:"):
+            info["alias"] = s[6:].strip()
         elif low.startswith("icon:"):
             if any(k in low for k in ("audio", "speaker", "headset", "headphone")):
                 info["audio"] = True
@@ -116,10 +171,15 @@ class Bluetooth:
             if rc == 0:
                 i = parse_device_info(info_text)
                 d.paired, d.connected, d.audio = i["paired"], i["connected"], i["audio"]
-                if i["name"]:
-                    d.name = i["name"]
-        # Audio devices first, but nothing is hidden.
-        return sorted(devices, key=lambda d: (not d.audio, d.name.lower()))
+                # Alias is the name a person set or saw in Mint settings,
+                # then the broadcast Name, then the list line. An address
+                # in any of those places is still no name at all.
+                d.name = real_device_name(d.address, i["alias"],
+                                          i["name"], d.name)
+        # Audio devices first. The window keeps unnamed non-audio junk
+        # collapsed; core returns everything so the count is real.
+        return sorted(devices,
+                      key=lambda d: (not d.audio, d.display_name.lower()))
 
     def pair(self, address):
         # NoInputNoOutput = "just works" pairing, which is what speakers

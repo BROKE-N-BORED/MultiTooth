@@ -1,6 +1,21 @@
 # MultiTooth Changelog
 
-## v1.0.1, 2026-12-10
+## v1.0.2, 2026-12-10
+
+Device list fix from the first real Mint PC, plus the v1.0.1
+installer fix. v1.0.1 was pushed but never released; this version
+supersedes it, so install this one.
+
+The Bluetooth tab showed rows of numbers like 22-4D-7E-E6-97-8F.
+Those devices do not broadcast a name at all, so nobody can tell
+what they are; the numbers were just their addresses. Now the list
+shows devices a person can recognize: anything with a real name,
+plus any speaker or paired device even if it has no name, labeled
+plainly. The unnamed rest are collapsed into one line with a real
+count and a Show them anyway button. Addresses are never shown as
+a name.
+
+## v1.0.1, 2026-12-10 (pushed, not released, superseded by v1.0.2)
 
 Installer fix from the first real Mint PC. v1.0 checked the wrong
 thing, so on a stock Mint it made an app folder with no pip in it,
