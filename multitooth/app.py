@@ -85,12 +85,18 @@ The movie setup (one speaker in front, one behind you)
 4. Play the movie. Turn the rear speaker volume down a little so it
    feels like the room, not a second TV.
 
+While MultiTooth is started it keeps watch. If the browser tries
+to play straight to a speaker and sneak around the app, MultiTooth
+catches it and moves it in, and the Room tab says what is playing
+through MultiTooth.
+
 If the speakers do not line up
-Bluetooth is slower than the computer speakers, so you may hear an
-echo. While started, press Sync clicks. One clean click means in
-sync. A double click means one speaker is early: add delay to the
-speaker you hear first (usually the computer), then Stop and Start
-again. Start around 100 to 200 ms and move in small steps.
+Bluetooth is slower than the computer speakers, so the computer
+has to wait. On the Room tab while started: press Use 180 ms as a
+starting point, press Sync clicks, then move the hold-back slider
+and press Apply delay until you hear one clean click. The app
+re-applies the routing for you. 180 is only a starting point, not
+a promise; your ears finish the job.
 
 The three ways to split sound
 Same sound everywhere: every ticked speaker plays the full sound.
@@ -121,6 +127,33 @@ class Worker(QThread):
             self.done.emit(self.fn(), None)
         except Exception as e:      # shown in plain words, never swallowed
             self.done.emit(None, e)
+
+
+class StreamWatcher(QThread):
+    """Catches programs that start after Start, or get restored by
+    the sound system straight to a remembered Bluetooth speaker.
+    Cheap pass every 1.5 seconds, off the UI thread, stopped for
+    good by Stop and by closing the app."""
+    checked = Signal(object, object)
+
+    def __init__(self, audio):
+        super().__init__()
+        self.audio = audio
+        self._stop = False
+
+    def stop(self):
+        self._stop = True
+
+    def run(self):
+        while not self._stop:
+            try:
+                self.checked.emit(self.audio.catch_streams(), None)
+            except Exception as e:
+                self.checked.emit(None, e)
+            for _ in range(15):          # 1.5 s, quick to stop
+                if self._stop:
+                    return
+                self.msleep(100)
 
 
 class RoomView(QWidget):
@@ -229,6 +262,9 @@ class MainWindow(QMainWindow):
         self.running = False
         self.last_detail = ""
         self._workers = []
+        self._watcher = None
+        self._running_mode = ""
+        self._running_setups = []
         self.saved = core.load_config(config_dir)
         loglayer.setup(config_dir)
         self.setWindowTitle("MultiTooth")
@@ -311,8 +347,11 @@ class MainWindow(QMainWindow):
         card_lay.addWidget(_label("Getting sound in the room"))
         self.checklist = QLabel(""); self.checklist.setWordWrap(True)
         card_lay.addWidget(self.checklist)
+        self.setup_card = card
         right.addWidget(card)
-        right.addWidget(_label("How should the sound be split?"))
+        self.split_label = _label("How should the sound be split?")
+        right.addWidget(self.split_label)
+        self.mode_hints = []
         self.mode_buttons = {}
         notes = {
             "same": "Every ticked speaker plays the full sound.",
@@ -329,7 +368,9 @@ class MainWindow(QMainWindow):
             radio.toggled.connect(lambda _c: self._sync_room())
             self.mode_buttons[key] = radio
             right.addWidget(radio)
-            right.addWidget(_label("    " + notes[key], hint=True))
+            hint = _label("    " + notes[key], hint=True)
+            self.mode_hints.append(hint)
+            right.addWidget(hint)
         if self.saved and self.saved.get("mode") in self.mode_buttons:
             self.mode_buttons[self.saved["mode"]].setChecked(True)
         row = QHBoxLayout()
@@ -340,9 +381,36 @@ class MainWindow(QMainWindow):
         self.stop_btn.setEnabled(False)
         row.addWidget(self.start_btn); row.addWidget(self.stop_btn)
         right.addLayout(row)
-        right.addWidget(_button("Sync clicks (while started)", self.sync_clicks))
-        right.addWidget(_label("Clicks tell you if the speakers line up. "
-                               "One clean click is in sync.", hint=True))
+        self.now_label = _label("Nothing is playing through MultiTooth "
+                                "yet. Press Start, then start your movie.")
+        right.addWidget(self.now_label)
+        self.sync_card = QFrame(); self.sync_card.setObjectName("card")
+        sync = QVBoxLayout(self.sync_card)
+        sync.addWidget(_label("Speakers out of sync?"))
+        sync.addWidget(_label("Bluetooth is slower, so hold the computer "
+                              "speakers back until the clicks line up.",
+                              hint=True))
+        srow = QHBoxLayout()
+        srow.addWidget(QLabel("Hold back ms"))
+        self.sync_slider = NoWheelSlider(Qt.Horizontal)
+        self.sync_slider.setRange(0, 600); self.sync_slider.setValue(0)
+        self.sync_slider.setMinimumHeight(36)
+        self.sync_value = QLabel("0"); self.sync_value.setMinimumWidth(38)
+        self.sync_slider.valueChanged.connect(
+            lambda v: self.sync_value.setText(str(v)))
+        srow.addWidget(self.sync_slider, 1); srow.addWidget(self.sync_value)
+        sync.addLayout(srow)
+        brow = QHBoxLayout()
+        brow.addWidget(_button("Use 180 ms", self.use_180))
+        brow.addWidget(_button("Apply delay", self.apply_delay))
+        sync.addLayout(brow)
+        sync.addWidget(_button("Sync clicks", self.sync_clicks))
+        sync.addWidget(_label("180 is a starting point, not a promise. "
+                              "One clean click is in sync; a double "
+                              "click means move the slider and Apply "
+                              "again.", hint=True))
+        self.sync_card.setVisible(False)   # running state only
+        right.addWidget(self.sync_card)
         right.addStretch(1)
         lay.addLayout(right, 2)
         return page
@@ -670,10 +738,90 @@ class MainWindow(QMainWindow):
             return
         path = core.make_click_wav(os.path.join(
             tempfile.gettempdir(), "multitooth-clicks.wav"))
-        self.status("Clicks playing. Double click means add delay to the "
-                    "speaker you hear first, then Stop and Start again.")
+        self.status("Clicks playing. One clean click is in sync. A "
+                    "double click means move the hold-back slider and "
+                    "press Apply delay.")
         self._bg(lambda: self.audio.play_file(path, core.VIRTUAL),
                  lambda _r, e: self._error(e) if e else None)
+
+
+    # ------------------------------------------------------- stream watcher
+    def _start_watcher(self):
+        self._stop_watcher()
+        self._watcher = StreamWatcher(self.audio)
+        self._watcher.checked.connect(self._watcher_checked)
+        self._watcher.start()
+
+    def _stop_watcher(self):
+        if self._watcher is not None:
+            self._watcher.stop()
+            self._watcher.wait(3000)
+            self._watcher = None
+
+    def _watcher_checked(self, result, error):
+        if not self.running:
+            return
+        if error:
+            self.last_detail = getattr(error, "detail", repr(error))
+            self.now_label.setText("Could not check what is playing. "
+                                   "Details has the exact error.")
+            return
+        self.now_label.setText(core.now_playing_text(result))
+
+    def _running_layout(self, running):
+        # While playing, setup homework gets out of the way so the
+        # sync controls are on screen, not below a scroll.
+        self.setup_card.setVisible(not running)
+        self.split_label.setVisible(not running)
+        for hint in self.mode_hints:
+            hint.setVisible(not running)
+        self.sync_card.setVisible(running)
+
+    def use_180(self):
+        self.sync_slider.setValue(180)
+        self.apply_delay()
+
+    def apply_delay(self):
+        if not self.running:
+            self.status("Press Start first, then set the delay.")
+            return
+        bluetooth = {s.name for s in self.sinks if s.bluetooth}
+        wired = [s for s in self._running_setups if s.sink not in bluetooth]
+        if not wired:
+            self.status("No computer or wired speaker is in this setup, "
+                        "so there is nothing to hold back here. Per "
+                        "speaker delay is on the Speakers tab.")
+            return
+        ms = self.sync_slider.value()
+        for setup in wired:
+            setup.delay_ms = ms
+            if setup.sink in self.rows:
+                self.rows[setup.sink]["delay"].setValue(ms)
+        mode, setups = self._running_mode, list(self._running_setups)
+        self._stop_watcher()
+        self._set_state("Applying", "#d9a45c")
+        self.status("Holding the computer speakers back %d ms. "
+                    "Re-applying the routing for you." % ms)
+        def work():
+            self.audio.stop()
+            return self.audio.start(mode, setups)
+        def done(_result, error):
+            if error:
+                self.running = False
+                self.start_btn.setEnabled(True)
+                self.stop_btn.setEnabled(False)
+                self._running_layout(False)
+                self._set_state("Not playing", "#7d7390")
+                return self._error(error)
+            self._set_state("Playing", "#7fc97f")
+            core.save_config({"mode": mode, "speakers": [
+                {"sink": x.sink, "role": x.role, "volume": x.volume,
+                 "delay_ms": x.delay_ms} for x in setups]}, self.config_dir)
+            self.status("Computer speakers held back %d ms. Press Sync "
+                        "clicks and listen for one clean click." % ms)
+            self._start_watcher()
+            self._sync_room()
+        self._bg(work, done)
 
     # ------------------------------------------------------------- start/stop
     def _missing(self):
@@ -718,28 +866,39 @@ class MainWindow(QMainWindow):
                 self._set_state("Not playing", "#7d7390")
                 return self._error(error)
             self.running = True
+            self._running_mode, self._running_setups = mode, list(setups)
             self.start_btn.setEnabled(False); self.stop_btn.setEnabled(True)
             self._set_state("Playing", "#7fc97f")
+            bluetooth = {x.name for x in self.sinks if x.bluetooth}
+            wired = [x for x in setups if x.sink not in bluetooth]
+            self.sync_slider.setValue(wired[0].delay_ms if wired else 0)
+            self._running_layout(True)
+            self.now_label.setText("Nothing is playing yet. "
+                                   "Start your movie.")
+            self._start_watcher()
             core.save_config({"mode": mode, "speakers": [
                 {"sink": s.sink, "role": s.role, "volume": s.volume,
                  "delay_ms": s.delay_ms} for s in setups]}, self.config_dir)
             names = {s.name: s.plain_name for s in self.sinks}
-            self.status("Playing through: %s. %d thing(s) already playing "
-                        "were moved over. If a movie stays on one speaker, "
-                        "pause it and play it again."
-                        % (", ".join("%s = %s" % (names.get(s.sink, s.sink),
-                                                  s.role) for s in setups),
-                           result["moved_streams"]))
+            self.status("Playing through: %s. MultiTooth is watching, "
+                        "so the browser cannot sneak around it."
+                        % ", ".join("%s = %s" % (names.get(s.sink, s.sink),
+                                                 s.role) for s in setups))
             self._sync_room()
         self._bg(lambda: self.audio.start(mode, setups), done)
 
     def stop(self):
+        self._stop_watcher()      # nothing moves streams after Stop
         errors = []
         try:
             errors = self.audio.stop()
         except Exception as e:
             self._error(e)
         self.running = False
+        self._running_mode, self._running_setups = "", []
+        self._running_layout(False)
+        self.now_label.setText("Nothing is playing through MultiTooth "
+                               "yet. Press Start, then start your movie.")
         self.start_btn.setEnabled(True); self.stop_btn.setEnabled(False)
         self._set_state("Not playing", "#7d7390")
         if errors:
@@ -751,6 +910,7 @@ class MainWindow(QMainWindow):
         self._sync_room()
 
     def closeEvent(self, event):
+        self._stop_watcher()
         if self.running:
             try:
                 self.audio.stop()

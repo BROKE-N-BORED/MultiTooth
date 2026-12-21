@@ -64,6 +64,8 @@ if HAVE_PYSIDE:
             self.stopped = 0
             self.volumes = []
             self.tests = []
+            self.catch_calls = 0
+            self.catch_result = {"playing": ["Firefox"], "caught": ["Firefox"], "failed": []}
 
         def sinks(self):
             return [core.Sink(ALSA, "Family 17h/19h HD Audio Controller "
@@ -90,6 +92,10 @@ if HAVE_PYSIDE:
 
         def play_test(self, path, sink, percent):
             self.tests.append((path, sink, percent))
+
+        def catch_streams(self):
+            self.catch_calls += 1
+            return dict(self.catch_result)
 
 
 @unittest.skipUnless(HAVE_PYSIDE, "PySide6 is not installed")
@@ -321,6 +327,59 @@ class GuiTests(unittest.TestCase):
         self.assertEqual(w.rows[BT]["volume"].value(), 60)
         self.assertEqual([(s, v) for _p, s, v in audio.tests], [(BT, 60)])
         self.assertIn("Volume was 0", w.status_label.text())
+
+
+    def _wait(self, check):
+        import time
+        for _i in range(300):
+            QApplication.processEvents()
+            if check():
+                return True
+            time.sleep(0.01)
+        return check()
+
+    def _start_movie(self, w):
+        w.rows[ALSA]["use"].setChecked(True)
+        w.rows[ALSA]["role"].setCurrentText("Front")
+        w.rows[BT]["use"].setChecked(True)
+        w.rows[BT]["role"].setCurrentText("Rear")
+        w.mode_buttons["movie"].setChecked(True)
+        w.start()
+        self.assertTrue(self._wait(lambda: w.running))
+
+    def test_watcher_shows_caught_browser_and_stop_stops_it(self):
+        w, audio = self.make_window()
+        self.assertFalse(w.sync_card.isVisibleTo(w))
+        self._start_movie(w)
+        self.assertTrue(self._wait(lambda: audio.catch_calls >= 1))
+        QApplication.processEvents()
+        self.assertIn("Caught Firefox", w.now_label.text())
+        self.assertIn("control it now", w.now_label.text())
+        self.assertIsNotNone(w._watcher)
+        w.stop()
+        self.assertIsNone(w._watcher)          # no thread left moving
+        self.assertFalse(w.running)
+        self.assertEqual(audio.stopped, 1)
+        calls = audio.catch_calls
+        import time; time.sleep(0.2); QApplication.processEvents()
+        self.assertEqual(audio.catch_calls, calls)
+
+    def test_delay_180_applies_without_tab_hunting(self):
+        w, audio = self.make_window()
+        self._start_movie(w)
+        self.assertTrue(w.sync_card.isVisibleTo(w))
+        self.assertEqual(w.sync_slider.value(), 0)   # no magic truth
+        w.use_180()
+        self.assertTrue(self._wait(lambda: len(audio.started) == 2
+                                   and w._watcher is not None))
+        mode, setups = audio.started[-1]
+        self.assertEqual(mode, "movie")
+        self.assertEqual({x.sink: x.delay_ms for x in setups},
+                         {ALSA: 180, BT: 0})
+        self.assertEqual(w.rows[ALSA]["delay"].value(), 180)
+        self.assertEqual(audio.stopped, 1)      # routing re-applied for him
+        self.assertIn("held back 180 ms", w.status_label.text())
+        w.stop()
 
 
 if __name__ == "__main__":

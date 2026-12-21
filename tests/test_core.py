@@ -556,7 +556,9 @@ class RealPcFixTests(unittest.TestCase):
             self.assertEqual(r.calls, [
                 ["pactl", "set-sink-mute", BT, "0"],
                 ["pactl", "set-sink-volume", BT, "60%"],
-                ["paplay", "--device=" + BT, "/tmp/t.wav"]])
+                ["paplay", "--client-name=MultiTooth",
+                 "--property=application.name=MultiTooth",
+                 "--device=" + BT, "/tmp/t.wav"]])
 
     def test_start_pins_combined_output_and_checks_volume_commands(self):
         with tempfile.TemporaryDirectory() as d:
@@ -581,6 +583,107 @@ class RealPcFixTests(unittest.TestCase):
             self.assertIn("would not set", caught.exception.plain)
             self.assertIn("No such entity", caught.exception.detail)
             self.assertTrue(r.find("pactl", "unload-module"))  # torn down
+
+class WatcherTests(unittest.TestCase):
+    SINKS = [{"index": 49, "name": ALSA}, {"index": 70, "name": BT},
+             {"index": 90, "name": core.VIRTUAL}]
+
+    def streams_json(self):
+        return json.dumps([
+            # The real-PC bypass: browser restored straight to Bluetooth.
+            {"index": 101, "driver": "PipeWire", "owner_module": 4294967295,
+             "client": 88, "sink": 70,
+             "properties": {"application.name": "Firefox",
+                            "media.name": "YouTube",
+                            "application.process.binary": "firefox"}},
+            # Already where it belongs.
+            {"index": 102, "driver": "PipeWire", "sink": 90,
+             "properties": {"application.name": "VLC media player"}},
+            # Our loopbacks: tagged, dont-move, and module-owned shapes.
+            {"index": 103, "driver": "PipeWire", "sink": 70,
+             "flags": ["DONT_MOVE"],
+             "properties": {"application.name": "MultiTooth"}},
+            {"index": 104, "driver": "PipeWire", "sink": 49,
+             "owner_module": 42,
+             "properties": {"application.name": "Something"}},
+            {"index": 105, "driver": "PipeWire", "sink": 49,
+             "properties": {"media.name": "Loopback to Computer"}},
+            # Our test beeps on the chosen speaker: never hijacked.
+            {"index": 106, "driver": "PipeWire", "sink": 70,
+             "properties": {"application.name": "MultiTooth",
+                            "application.process.binary": "paplay"}},
+            # Unknown system plumbing with no application: left alone.
+            {"index": 107, "driver": "PipeWire", "sink": 49,
+             "properties": {"media.name": "bell-window-system"}},
+        ])
+
+    def make(self, d, json_mode=True):
+        def extra(cmd):
+            if json_mode and cmd == ["pactl", "--format=json", "list", "sinks"]:
+                return 0, json.dumps(self.SINKS), ""
+            if json_mode and cmd == ["pactl", "--format=json", "list", "sink-inputs"]:
+                return 0, self.streams_json(), ""
+            if not json_mode and cmd[:2] == ["pactl", "--format=json"]:
+                return 1, "", "old pactl"
+            if not json_mode and cmd == ["pactl", "list", "sinks"]:
+                return 0, ("Sink #49\n\tName: %s\nSink #70\n\tName: %s\n"
+                           "Sink #90\n\tName: %s\n" % (ALSA, BT, core.VIRTUAL)), ""
+            if not json_mode and cmd == ["pactl", "list", "sink-inputs"]:
+                return 0, (
+                    "Sink Input #101\n\tDriver: PipeWire\n"
+                    "\tOwner Module: 4294967295\n\tClient: 88\n\tSink: 70\n"
+                    "\tProperties:\n\t\tapplication.name = \"Firefox\"\n"
+                    "Sink Input #103\n\tDriver: PipeWire\n\tSink: 70\n"
+                    "\tFlags: DONT_MOVE\n\tProperties:\n"
+                    "\t\tapplication.name = \"MultiTooth\"\n"), ""
+            return None
+        r = FakeRunner(extra=extra)
+        audio = core.Audio(runner=r, config_dir=d)
+        with open(os.path.join(d, "state.json"), "w") as f:
+            json.dump({"modules": ["41", "42", "43"],
+                       "previous_default": ALSA}, f)
+        return audio, r
+
+    def test_watcher_catches_browser_never_loopbacks_or_test_sound(self):
+        with tempfile.TemporaryDirectory() as d:
+            audio, r = self.make(d)
+            result = audio.catch_streams()
+            self.assertEqual(r.find("pactl", "move-sink-input"),
+                             [["pactl", "move-sink-input", "101",
+                               core.VIRTUAL]])
+            self.assertEqual(result["caught"], ["Firefox"])
+            self.assertIn("VLC", result["playing"])
+            self.assertIn("Firefox", result["playing"])
+            self.assertEqual(result["failed"], [])
+
+    def test_watcher_text_fallback(self):
+        with tempfile.TemporaryDirectory() as d:
+            audio, r = self.make(d, json_mode=False)
+            result = audio.catch_streams()
+            self.assertEqual(result["caught"], ["Firefox"])
+            self.assertEqual(len(r.find("pactl", "move-sink-input")), 1)
+
+    def test_now_playing_plain_words(self):
+        self.assertIn("Caught Firefox and moved it into MultiTooth",
+                      core.now_playing_text({"playing": ["Firefox"],
+                                             "caught": ["Firefox"],
+                                             "failed": []}))
+        self.assertEqual(core.now_playing_text(
+            {"playing": ["Firefox"], "caught": [], "failed": []}),
+            "Playing through MultiTooth: Firefox.")
+        self.assertIn("Nothing is playing yet. Start your movie.",
+                      core.now_playing_text({"playing": [], "caught": [],
+                                             "failed": []}))
+
+    def test_loopbacks_tagged_and_dont_move(self):
+        cmds = core.plan_commands("movie", [SpeakerSetup(ALSA, "Front"),
+                                            SpeakerSetup(BT, "Rear")])
+        for kind, argv in cmds:
+            if kind == "loopback":
+                self.assertIn("sink_input_properties="
+                              "application.name=MultiTooth", argv)
+                self.assertEqual(opts(argv)["sink_dont_move"], "true")
+
 
 import installer  # noqa: E402
 from unittest import mock  # noqa: E402

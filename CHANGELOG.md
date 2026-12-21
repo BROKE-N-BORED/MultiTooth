@@ -1,5 +1,28 @@
 # MultiTooth Changelog
 
+## v1.0.4, 2026-12-10
+
+The browser can no longer sneak around MultiTooth. On the first real
+Mint PC, sound came out of the computer and the Bluetooth speaker,
+but the browser was playing straight to the Bluetooth speaker, not
+through the app, so the app controls and delay did not govern it and
+the speakers were badly out of sync. Start only moved what was
+already playing; a browser started later, or restored by the sound
+system to the speaker it remembers, bypassed everything.
+
+Now, while started, MultiTooth checks every 1.5 seconds and moves
+any clear application stream into itself. Its own loopbacks and test
+sounds are tagged and never touched, and unknown system plumbing is
+left alone. The Room tab says in plain words what is playing through
+MultiTooth, or that nothing is playing yet. Stop and closing the app
+stop the watcher for good.
+
+Delay is simple now: while playing, the Room tab has one hold-back
+slider for the computer speakers, a Use 180 ms starting point, Apply
+delay (the app re-applies the routing for you), and Sync clicks next
+to it. No tab hunting, no Stop and Start by hand. Per speaker delay
+stays on the Speakers tab.
+
 ## v1.0.3, 2026-12-10
 
 Speakers tab fix from the first real Mint PC, where none of it

@@ -332,6 +332,145 @@ def parse_short_ids(text):
     return ids
 
 
+# ------------------------------------------------------------------ streams
+@dataclass
+class Stream:
+    """One playback stream (a sink-input), with who it belongs to."""
+    index: str
+    sink: str = ""                 # sink NAME it sits on, if known
+    properties: dict = field(default_factory=dict)
+    owner_module: str = ""
+    driver: str = ""
+    flags: str = ""
+
+    @property
+    def app_name(self):
+        return str(self.properties.get("application.name", "")).strip()
+
+    @property
+    def plain_name(self):
+        name = self.app_name
+        low = name.lower()
+        for known, plain in (("firefox", "Firefox"), ("chromium", "Chromium"),
+                             ("chrome", "Chrome"), ("brave", "Brave"),
+                             ("vlc", "VLC"), ("mpv", "mpv")):
+            if known in low:
+                return plain
+        return name
+
+
+def is_own_stream(stream, own_modules=()):
+    """True for MultiTooth's own loopbacks and test sounds, and for
+    system loopbacks generally. Moving one of these into the virtual
+    sink would be feedback, so the watcher is layered and cautious:
+
+    1. our loopbacks and test sounds are tagged
+       application.name=MultiTooth when created;
+    2. a stream owned by a module we loaded is ours;
+    3. our loopbacks carry sink_dont_move, shown as DONT_MOVE;
+    4. anything calling itself a loopback is left alone.
+    """
+    props = stream.properties
+    if stream.owner_module and str(stream.owner_module) in \
+            {str(m) for m in own_modules}:
+        return True
+    if stream.app_name.lower() == "multitooth":
+        return True
+    if "dont_move" in str(stream.flags).lower():
+        return True
+    haystack = " ".join(str(props.get(k, "")) for k in
+                        ("application.name", "media.name", "node.name",
+                         "application.process.binary")).lower()
+    if "loopback" in haystack or "loopback" in stream.driver.lower():
+        return True
+    if str(props.get("node.name", "")).startswith(VIRTUAL):
+        return True
+    return False
+
+
+def is_app_stream(stream, own_modules=()):
+    """Only streams that clearly belong to an application are ever
+    moved. No application name, no move: unknown system plumbing is
+    safer left exactly where it is."""
+    return bool(stream.app_name) and not is_own_stream(stream, own_modules)
+
+
+def parse_sink_inputs_json(text, sink_names=None):
+    sink_names = sink_names or {}
+    out = []
+    for item in json.loads(text):
+        if not isinstance(item, dict) or "index" not in item:
+            continue
+        sink = item.get("sink", "")
+        flags = item.get("flags", "")
+        out.append(Stream(
+            str(item["index"]),
+            sink_names.get(str(sink), str(sink) if not str(sink).isdigit() else ""),
+            dict(item.get("properties") or {}),
+            str(item.get("owner_module", "") or ""),
+            str(item.get("driver", "") or ""),
+            " ".join(flags) if isinstance(flags, list) else str(flags or "")))
+    return out
+
+
+def parse_sink_inputs_text(text, sink_names=None):
+    sink_names = sink_names or {}
+    out, cur = [], None
+    for line in text.splitlines():
+        m = re.match(r"Sink Input #(\d+)$", line.strip())
+        if m:
+            cur = Stream(m.group(1)); out.append(cur); continue
+        if cur is None:
+            continue
+        s = line.strip()
+        prop = re.match(r'([\w.]+) = "(.*)"$', s)
+        if prop:
+            cur.properties[prop.group(1)] = prop.group(2)
+        elif s.startswith("Driver:"):
+            cur.driver = s[7:].strip()
+        elif s.startswith("Owner Module:"):
+            cur.owner_module = s[13:].strip()
+        elif s.startswith("Sink:"):
+            raw = s[5:].strip()
+            cur.sink = sink_names.get(raw, "" if raw.isdigit() else raw)
+        elif s.startswith("Flags:"):
+            cur.flags = s[6:].strip()
+    return out
+
+
+def parse_sink_names_json(text):
+    return {str(s["index"]): s["name"] for s in json.loads(text)
+            if isinstance(s, dict) and "index" in s and s.get("name")}
+
+
+def parse_sink_names_text(text):
+    names, index = {}, None
+    for line in text.splitlines():
+        m = re.match(r"Sink #(\d+)$", line.strip())
+        if m:
+            index = m.group(1)
+        elif index and line.strip().startswith("Name:"):
+            names[index] = line.strip()[5:].strip(); index = None
+    return names
+
+
+def now_playing_text(result):
+    """The Room line that tells him his controls govern the sound."""
+    playing = result.get("playing", [])
+    caught = result.get("caught", [])
+    if caught:
+        who = ", ".join(caught)
+        return ("Caught %s and moved it into MultiTooth. "
+                "Your volume and delay control it now." % who)
+    if playing:
+        return "Playing through MultiTooth: " + ", ".join(playing) + "."
+    if result.get("failed"):
+        return ("A program would not move into MultiTooth: "
+                + ", ".join(result["failed"])
+                + ". Pause it and play it again.")
+    return "Nothing is playing yet. Start your movie."
+
+
 # ------------------------------------------------------------------ routing
 @dataclass
 class SpeakerSetup:
@@ -409,7 +548,12 @@ def plan_commands(mode, setups):
                      ["pactl", "load-module", "module-loopback",
                       "source=" + source, "sink=" + s.sink,
                       "latency_msec=%d" % (BASE_LATENCY_MS + s.delay_ms),
-                      "source_dont_move=true", "sink_dont_move=true"]))
+                      "source_dont_move=true", "sink_dont_move=true",
+                      # Tag our own streams so the watcher can
+                      # never mistake a loopback for a movie.
+                      # PipeWire and PulseAudio both document
+                      # sink_input_properties for module-loopback.
+                      "sink_input_properties=application.name=MultiTooth"]))
     return cmds
 
 
@@ -538,6 +682,59 @@ class Audio:
             return True
         return False
 
+
+    def streams(self):
+        """Every playback stream, with properties and sink names."""
+        rc, out, _ = self._pactl("--format=json", "list", "sinks")
+        if rc == 0 and out.strip().startswith("["):
+            try:
+                names = parse_sink_names_json(out)
+                rc, out, err = self._pactl("--format=json", "list",
+                                           "sink-inputs")
+                if rc == 0 and out.strip().startswith("["):
+                    return parse_sink_inputs_json(out, names)
+            except (ValueError, KeyError, TypeError):
+                pass
+        rc, out, err = self._pactl("list", "sinks")
+        names = parse_sink_names_text(out) if rc == 0 else {}
+        rc, out, err = self._pactl("list", "sink-inputs")
+        if rc != 0:
+            raise AudioError("Could not see what is playing.",
+                             (out + err).strip())
+        return parse_sink_inputs_text(out, names)
+
+    def catch_streams(self):
+        """One watcher pass while running.
+
+        Start only moves what was already playing. A browser started
+        later, or restored by WirePlumber to the Bluetooth speaker it
+        remembers, used to sneak straight past MultiTooth: sound came
+        out, but no app control or delay governed it (real PC,
+        2026-12-10). This moves any clear application stream that is
+        not on the virtual sink onto it, and never touches our own
+        loopbacks or test sounds (see is_own_stream).
+        """
+        state = self.load_state() or {}
+        own = state.get("modules", [])
+        playing, caught, failed = [], [], []
+        for stream in self.streams():
+            if not is_app_stream(stream, own):
+                continue
+            if stream.sink == VIRTUAL:
+                if stream.plain_name not in playing:
+                    playing.append(stream.plain_name)
+                continue
+            if not stream.sink:
+                continue        # cannot tell where it is: leave it alone
+            rc, _out, _err = self._pactl("move-sink-input", stream.index,
+                                         VIRTUAL)
+            bucket = caught if rc == 0 else failed
+            if stream.plain_name not in bucket:
+                bucket.append(stream.plain_name)
+            if rc == 0 and stream.plain_name not in playing:
+                playing.append(stream.plain_name)
+        return {"playing": playing, "caught": caught, "failed": failed}
+
     def _must(self, argv, plain):
         rc, out, err = self.run(argv)
         if rc != 0:
@@ -557,7 +754,9 @@ class Audio:
         self.prepare_sink(sink, percent)
 
     def play_file(self, path, sink):
-        argv = ["paplay", "--device=" + sink, path]
+        argv = ["paplay", "--client-name=MultiTooth",
+                "--property=application.name=MultiTooth",
+                "--device=" + sink, path]
         rc, out, err = self.run(argv, timeout=30)
         if rc != 0:
             raise AudioError("Could not play the test sound on that speaker.",

@@ -31,11 +31,15 @@ speaker behind you, like surround sound.
 
 ## If the speakers echo
 
-Bluetooth is slower than the computer speakers. While started, press
-**Sync clicks**. One clean click means in sync. A double click means
-add delay to the speaker you hear first (usually the computer, start
-around 100 to 200 ms), then Stop and Start again. Delay is on the
-Speakers tab.
+While MultiTooth is started it keeps watch: if the browser tries to
+play straight to a speaker, MultiTooth catches it and moves it in,
+and the Room tab says what is playing through MultiTooth.
+
+Bluetooth is slower than the computer speakers, so the computer has
+to wait. On the Room tab while started, press **Use 180 ms**, press
+**Sync clicks**, then move the hold-back slider and press **Apply
+delay** until you hear one clean click. 180 is a starting point, not
+a promise.
 
 ## The three ways to split sound
 

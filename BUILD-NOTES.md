@@ -188,3 +188,27 @@ slider changes apply to the sink, Test sound unmutes and sets the
 level before two stereo beeps with a wake-up silence, and Start
 pins the virtual sink at 100 percent unmuted and checks every
 pactl volume command (v1.0 ignored those return codes).
+
+## v1.0.4 stream watcher
+
+Real-PC report 2026-12-10 22:17: browser audio reached the Bluetooth
+speaker directly, app controls did not govern it, terrible delay.
+Proven in code: start() moved only pre-existing sink-inputs once;
+nothing caught streams created or recreated after Start. Suspected,
+not proven on his machine: WirePlumber stream-restore sent the
+browser to its remembered Bluetooth sink despite the default.
+
+Official docs checked: PipeWire module-loopback lists
+sink_input_properties and sink_dont_move; PulseAudio module-loopback
+lists the same; paplay has --client-name and --property. So our
+loopbacks and test sounds are tagged application.name=MultiTooth.
+Watcher safety is layered: tagged name, owner module in state.json,
+DONT_MOVE flag, loopback in name/driver, multitooth node name; and
+only streams with an application.name are ever moved. Unknown
+plumbing and streams whose sink cannot be resolved are left alone.
+JSON first (sink index mapped to name, virtual included), text
+fallback. Test sound while running stays on the chosen speaker
+because it is tagged MultiTooth; sync clicks already target the
+virtual sink. Delay apply tears routing down and starts it again
+behind one button, watcher stopped during the swap and restarted
+after; latency_msec honesty from v1.0 still applies.
